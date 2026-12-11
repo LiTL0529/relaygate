@@ -1,0 +1,34 @@
+relaygate:
+  admin-key: test-admin
+  tenants:
+    - { id: t1, keys: [ "sk-test" ], tpm: 1000000, rpm: 100000 }
+    - { id: tiny, keys: [ "sk-tiny" ], tpm: 1000000, rpm: 2 }
+    - { id: other, keys: [ "sk-other" ], tpm: 1000000, rpm: 100000 }
+  providers:
+    - { id: a, type: openai, base-url: "${fake.a.url}/v1" }
+    - { id: b, type: openai, base-url: "${fake.b.url}/v1" }
+    - { id: claude, type: anthropic, base-url: "${fake.a.url}" }
+  models:
+    - name: chat
+      deployments:
+        - { provider: a, model: m-a }
+        - { provider: b, model: m-b }
+    - name: only-a
+      deployments:
+        - { provider: a, model: m-a }
+    - name: claude
+      deployments:
+        - { provider: claude, model: claude-x }
+  upstream:
+    first-token-timeout: 1s
+    idle-timeout: 2s
+  breaker:
+    min-calls: 50
+  cache:
+    semantic:
+      enabled: true
+      threshold: 0.9
+      embedding-provider: a
+      embedding-model: emb
+  usage:
+    flush-interval: 50ms

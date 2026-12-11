@@ -1,0 +1,123 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: relaygate
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+  datasource:
+    url: jdbc:h2:mem:relaygate;MODE=MySQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+      platform: h2
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  health:
+    redis:
+      enabled: false
+  metrics:
+    tags:
+      application: relaygate
+
+relaygate:
+  admin-key: ${RELAYGATE_ADMIN_KEY:admin-change-me}
+
+  tenants:
+    - id: demo
+      keys: [ "sk-relaygate-demo" ]
+      tpm: 2000000
+      rpm: 100000
+    - id: small-team
+      keys: [ "sk-relaygate-small" ]
+      tpm: 2000
+      rpm: 20
+
+  providers:
+    # --- local mock upstreams (see mock-upstream module) ---
+    - id: mock-a
+      type: openai
+      base-url: http://${MOCK_A_HOST:localhost}:9001/v1
+    - id: mock-b
+      type: openai
+      base-url: http://${MOCK_B_HOST:localhost}:9002/v1
+    - id: mock-claude
+      type: anthropic
+      base-url: http://${MOCK_A_HOST:localhost}:9001
+    # --- real providers: set the API key env var and add them to a model below ---
+    - id: deepseek
+      type: openai
+      base-url: https://api.deepseek.com/v1
+      api-key: ${DEEPSEEK_API_KEY:}
+    - id: qwen
+      type: openai
+      base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      api-key: ${DASHSCOPE_API_KEY:}
+    - id: anthropic
+      type: anthropic
+      base-url: https://api.anthropic.com
+      api-key: ${ANTHROPIC_API_KEY:}
+
+  models:
+    - name: mock-chat
+      strategy: least-latency
+      deployments:
+        - { provider: mock-a, model: mock-gpt, weight: 1 }
+        - { provider: mock-b, model: mock-gpt, weight: 1 }
+    # single deployment: for "direct vs. through the gateway" overhead benchmarks
+    - name: mock-a-only
+      deployments:
+        - { provider: mock-a, model: mock-gpt }
+    - name: mock-claude
+      deployments:
+        - { provider: mock-claude, model: mock-claude-sonnet }
+    - name: deepseek-chat
+      deployments:
+        - { provider: deepseek, model: deepseek-chat, weight: 3 }
+        - { provider: qwen, model: qwen-plus, weight: 1 }
+
+  rate-limit:
+    backend: local          # local | redis
+    default-max-tokens: 1024
+    fail-open: true
+
+  cache:
+    exact:
+      enabled: true
+      ttl: 10m
+      max-entries: 10000
+    semantic:
+      enabled: false
+      threshold: 0.92
+      embedding-provider: mock-a
+      embedding-model: mock-embedding
+
+  upstream:
+    connect-timeout: 5s
+    first-token-timeout: 30s
+    idle-timeout: 60s
+    max-connections: 5000
+    max-attempts: 3
+
+  breaker:
+    window-size: 20
+    min-calls: 5
+    failure-rate-threshold: 0.5
+    open-duration: 15s
+
+  usage:
+    batch-size: 500
+    flush-interval: 1s
+    buffer-size: 100000

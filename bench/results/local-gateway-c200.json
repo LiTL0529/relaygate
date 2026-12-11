@@ -1,0 +1,1 @@
+{"concurrency":200,"durationSec":30,"stream":true,"ok":2686,"errors":0,"rps":89.53,"chunksPerSec":9221.9,"ttftMs":{"p50":230.0,"p90":249.5,"p99":254.3,"max":258.5},"totalMs":{"p50":2211.1,"p90":2230.5,"p99":2235.5,"max":2238.4}}
