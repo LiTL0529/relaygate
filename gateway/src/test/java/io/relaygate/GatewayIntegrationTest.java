@@ -2,6 +2,8 @@ package io.relaygate;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.relaygate.common.Json;
+import io.relaygate.routing.DeploymentState;
+import io.relaygate.routing.ModelRouter;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -48,6 +50,8 @@ class GatewayIntegrationTest {
     WebTestClient web;
     @Autowired
     JdbcTemplate jdbc;
+    @Autowired
+    ModelRouter router;
     @LocalServerPort
     int port;
 
@@ -127,6 +131,54 @@ class GatewayIntegrationTest {
             streamData("sk-test", body("only-a", true, "reuse " + i, null), UUID.randomUUID().toString());
         }
         assertThat(A.connections.get() - before).as("new upstream TCP connections").isZero();
+    }
+
+    @Test
+    void cleanHttpEofWithoutProtocolTerminatorIsAnErrorAndNeverCached() {
+        A.mode = FakeUpstream.Mode.TRUNCATED;
+        for (String alias : List.of("only-a", "claude")) {
+            String prompt = UUID.randomUUID().toString();
+            String rid = UUID.randomUUID().toString();
+            var data = streamData("sk-test", body(alias, true, prompt, "\"temperature\":0"), rid);
+            assertThat(concatContent(data)).isEqualTo(FakeUpstream.CONTENT);
+            assertThat(data).doesNotContain("[DONE]");
+            assertThat(Json.read(data.getLast()).at("/error/code").asText()).isEqualTo("upstream_failed");
+            assertThat(usageStatus(rid)).isEqualTo("ERROR");
+            post("sk-test", body(alias, false, prompt, "\"temperature\":0"), UUID.randomUUID().toString())
+                    .exchange().expectStatus().isEqualTo(502);
+        }
+        assertThat(A.hits.get()).isEqualTo(4);
+    }
+
+    @Test
+    void emptyStreamOrBareTerminatorNeverLooksSuccessful() {
+        for (var mode : List.of(FakeUpstream.Mode.EMPTY, FakeUpstream.Mode.DONE_ONLY)) {
+            A.mode = mode;
+            post("sk-test", body("only-a", true, "empty", null), UUID.randomUUID().toString())
+                    .exchange().expectStatus().isEqualTo(502);
+        }
+    }
+
+    @Test
+    void truncatedStreamCountsAsDeploymentFailureAndNeverFailsOverAfterFirstFrame() {
+        A.mode = FakeUpstream.Mode.TRUNCATED;
+        B.mode = FakeUpstream.Mode.TRUNCATED;
+        long beforeFailures = router.all().stream()
+                .filter(d -> d.deployment().alias().equals("chat"))
+                .mapToLong(DeploymentState::failures).sum();
+
+        String rid = UUID.randomUUID().toString();
+        var data = streamData("sk-test", body("chat", true, "midstream-cut", null), rid);
+        assertThat(concatContent(data)).isEqualTo(FakeUpstream.CONTENT);
+        assertThat(data).doesNotContain("[DONE]");
+        assertThat(Json.read(data.getLast()).at("/error/code").asText()).isEqualTo("upstream_failed");
+        assertThat(A.hits.get() + B.hits.get()).as("must not failover after emitting chunks").isEqualTo(1);
+        assertThat(usageStatus(rid)).isEqualTo("ERROR");
+
+        long afterFailures = router.all().stream()
+                .filter(d -> d.deployment().alias().equals("chat"))
+                .mapToLong(DeploymentState::failures).sum();
+        assertThat(afterFailures - beforeFailures).as("truncated stream counts against deployment failures").isEqualTo(1);
     }
 
     @Test
