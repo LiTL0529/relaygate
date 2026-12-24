@@ -4,6 +4,7 @@ import io.relaygate.protocol.ChatChunk;
 import io.relaygate.protocol.ChunkAggregator;
 import io.relaygate.protocol.TokenEstimator;
 import io.relaygate.protocol.Usage;
+import io.relaygate.ratelimit.Decision;
 import io.relaygate.routing.DeploymentState;
 
 /** Mutable per-request bookkeeping. Reactor delivers onNext serially, so no locking is needed. */
@@ -11,7 +12,7 @@ final class RequestState {
     final String requestId;
     final long startNanos = System.nanoTime();
     final long estimatedPrompt;
-    final long reserved;
+    final Decision tokenDecision;
     /** Only present when the response will be cached; otherwise nothing is buffered. */
     final ChunkAggregator aggregator;
     final TokenEstimator.Counter completionCounter = new TokenEstimator.Counter();
@@ -21,10 +22,10 @@ final class RequestState {
     volatile Usage usage;
     volatile boolean anyChunk;
 
-    RequestState(String requestId, long estimatedPrompt, long reserved, boolean aggregate) {
+    RequestState(String requestId, long estimatedPrompt, Decision tokenDecision, boolean aggregate) {
         this.requestId = requestId;
         this.estimatedPrompt = estimatedPrompt;
-        this.reserved = reserved;
+        this.tokenDecision = tokenDecision;
         this.aggregator = aggregate ? new ChunkAggregator() : null;
     }
 

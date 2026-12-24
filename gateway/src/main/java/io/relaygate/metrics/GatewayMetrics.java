@@ -68,7 +68,19 @@ public class GatewayMetrics {
     }
 
     public void rateLimited(String tenant) {
-        counter("relaygate.ratelimit.rejected", "tenant", tenant).increment();
+        rateLimited(tenant, "unknown");
+    }
+
+    public void rateLimited(String tenant, String dimension) {
+        counter("relaygate.ratelimit.rejected", "tenant", tenant, "dimension", dimension).increment();
+    }
+
+    public void rateLimitError(String tenant, String mode) {
+        counter("relaygate.ratelimit.errors", "tenant", tenant, "mode", mode).increment();
+    }
+
+    public void rateLimitSettleFailed(String tenant) {
+        counter("relaygate.ratelimit.settle.failed", "tenant", tenant).increment();
     }
 
     public void usageDropped() {

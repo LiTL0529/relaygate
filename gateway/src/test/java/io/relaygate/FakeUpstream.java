@@ -25,6 +25,7 @@ public final class FakeUpstream implements AutoCloseable {
     public final AtomicInteger hits = new AtomicInteger();
     /** TCP connections accepted, to verify the gateway's upstream pool reuses connections. */
     public final AtomicInteger connections = new AtomicInteger();
+    public final AtomicInteger embeddingHits = new AtomicInteger();
     public volatile String lastBody;
     private final DisposableServer server;
 
@@ -48,6 +49,7 @@ public final class FakeUpstream implements AutoCloseable {
         chunkDelay = Duration.ZERO;
         repeat = 1;
         hits.set(0);
+        embeddingHits.set(0);
         lastBody = null;
     }
 
@@ -112,6 +114,7 @@ public final class FakeUpstream implements AutoCloseable {
 
     private Publisher<Void> embeddings(HttpServerRequest req, HttpServerResponse res) {
         return req.receive().aggregate().asString().flatMap(body -> {
+            embeddingHits.incrementAndGet();
             String text = Json.read(body).path("input").asText().toLowerCase().replaceAll("[^a-z ]", "");
             float[] v = new float[64];
             for (int i = 0; i + 1 < text.length(); i++) v[((text.charAt(i) * 31 + text.charAt(i + 1)) & 0x7fffffff) % 64] += 1;
