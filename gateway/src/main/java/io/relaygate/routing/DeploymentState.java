@@ -46,14 +46,18 @@ public final class DeploymentState {
         return (ttft < 0 ? 0 : ttft) * (1 + inflight.get());
     }
 
-    public void onSuccess(long now) {
+    public void onSuccess(CircuitBreaker.Permit permit, long now) {
         successes.increment();
-        breaker.onSuccess(now);
+        breaker.onSuccess(permit, now);
     }
 
-    public void onFailure(long now) {
+    public void onFailure(CircuitBreaker.Permit permit, long now) {
         failures.increment();
-        breaker.onFailure(now);
+        breaker.onFailure(permit, now);
+    }
+
+    public void onIgnored(CircuitBreaker.Permit permit) {
+        breaker.onIgnored(permit);
     }
 
     public Deployment deployment() {

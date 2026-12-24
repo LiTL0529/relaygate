@@ -18,6 +18,7 @@ import io.relaygate.protocol.TokenEstimator;
 import io.relaygate.protocol.Usage;
 import io.relaygate.provider.ProviderRegistry;
 import io.relaygate.ratelimit.RateLimiter;
+import io.relaygate.routing.CircuitBreaker;
 import io.relaygate.routing.DeploymentState;
 import io.relaygate.routing.ModelRouter;
 import io.relaygate.usage.UsageEvent;
@@ -105,7 +106,7 @@ public class ChatService {
                     return Flux.error(GatewayException.rateLimited(decision.retryAfterMillis()));
                 }
                 metrics.requestStarted();
-                return attempt(plan, 0, req, st, null)
+                return attempt(plan, 0, 0, req, st, null, null)
                         .doOnNext(st::onChunk)
                         .doFinally(sig -> finish(tenant, req, lookup, st, sig));
             });
@@ -113,23 +114,63 @@ public class ChatService {
     }
 
     /**
-     * Tries deployments in order. A deployment may be skipped (breaker refuses) or fail; we move on to the next one
-     * only if nothing has been sent to the client yet - after the first chunk, switching upstream would splice two
-     * different answers into one response, so mid-stream errors are surfaced instead.
+     * Tries deployments in order. Candidate index and actual attempts are tracked separately so skipped open
+     * breakers do not burn retry budget. Failover is only counted when actually entering a next call, and only
+     * allowed before the first chunk has been emitted to the client.
      */
-    private Flux<ChatChunk> attempt(List<DeploymentState> plan, int from, ChatRequest req, RequestState st, Throwable last) {
-        int i = from;
-        while (i < plan.size() && i < maxAttempts && !plan.get(i).breaker().tryAcquire(clock.millis())) i++;
-        if (i >= plan.size() || i >= maxAttempts) {
+    private Flux<ChatChunk> attempt(List<DeploymentState> plan, int from, int attemptsUsed,
+                                    ChatRequest req, RequestState st, Throwable last, String failedFrom) {
+        return Flux.defer(() -> attemptNext(plan, from, attemptsUsed, req, st, last, failedFrom));
+    }
+
+    private Flux<ChatChunk> attemptNext(List<DeploymentState> plan, int from, int attemptsUsed,
+                                        ChatRequest req, RequestState st, Throwable last, String failedFrom) {
+        if (attemptsUsed >= maxAttempts) {
             return Flux.error(last != null ? GatewayException.upstreamFailed(last) : GatewayException.noHealthyUpstream(req.model()));
         }
-        final int idx = i;
-        DeploymentState ds = plan.get(i);
+        int chosen = -1;
+        CircuitBreaker.Permit acquired = null;
+        long now = clock.millis();
+        for (int i = from; i < plan.size(); i++) {
+            var p = plan.get(i).breaker().tryAcquire(now);
+            if (p.isPresent()) {
+                chosen = i;
+                acquired = p.get();
+                break;
+            }
+        }
+        if (acquired == null) {
+            return Flux.error(last != null ? GatewayException.upstreamFailed(last) : GatewayException.noHealthyUpstream(req.model()));
+        }
+
+        final int idx = chosen;
+        final DeploymentState ds = plan.get(idx);
+        final CircuitBreaker.Permit permit = acquired;
+        final int nextAttempts = attemptsUsed + 1;
+        if (failedFrom != null) {
+            log.warn("[{}] {} failed before first chunk ({}), failing over to {}",
+                    st.requestId, failedFrom, reason(last), ds.deployment().id());
+            metrics.failover(failedFrom);
+        }
+
         ProviderProps provider = providers.provider(ds.deployment().providerId());
         AtomicBoolean emitted = new AtomicBoolean();
         long start = System.nanoTime();
 
-        return providers.adapterFor(provider).stream(provider, ds.deployment().model(), req)
+        Flux<ChatChunk> stream;
+        try {
+            stream = providers.adapterFor(provider).stream(provider, ds.deployment().model(), req);
+        } catch (Throwable e) {
+            if (countsAgainstUpstream(e)) {
+                ds.onFailure(permit, clock.millis());
+                metrics.upstreamError(provider.id(), reason(e));
+                return attempt(plan, idx + 1, nextAttempts, req, st, e, ds.deployment().id());
+            }
+            ds.onIgnored(permit);
+            return Flux.error(GatewayException.upstreamFailed(e));
+        }
+
+        return stream
                 // One timer per request, for the first token only. The inter-chunk idle timeout is enforced by
                 // Netty's read-timeout handler on the upstream connection (see GatewayConfig): a Reactor timer per
                 // chunk would schedule and cancel tens of thousands of tasks per second on the parallel scheduler.
@@ -143,22 +184,20 @@ public class ChatService {
                         st.onFirstChunk(ds, ttft);
                     }
                 })
-                .doOnComplete(() -> ds.onSuccess(clock.millis()))
+                .doOnComplete(() -> ds.onSuccess(permit, clock.millis()))
                 .doOnError(e -> {
                     if (countsAgainstUpstream(e)) {
-                        ds.onFailure(clock.millis());
+                        ds.onFailure(permit, clock.millis());
                         metrics.upstreamError(provider.id(), reason(e));
                     } else {
-                        ds.breaker().onIgnored();
+                        ds.onIgnored(permit);
                     }
                 })
-                .doOnCancel(() -> ds.breaker().onIgnored())
+                .doOnCancel(() -> ds.onIgnored(permit))
                 .doFinally(s -> ds.inflight().decrementAndGet())
                 .onErrorResume(e -> {
                     if (!emitted.get() && countsAgainstUpstream(e)) {
-                        log.warn("[{}] {} failed before first token ({}), failing over", st.requestId, ds.deployment().id(), reason(e));
-                        metrics.failover(ds.deployment().id());
-                        return attempt(plan, idx + 1, req, st, e);
+                        return attempt(plan, idx + 1, nextAttempts, req, st, e, ds.deployment().id());
                     }
                     return Flux.error(GatewayException.upstreamFailed(e));
                 });
