@@ -1,5 +1,6 @@
 CREATE TABLE IF NOT EXISTS usage_log (
     id                BIGINT AUTO_INCREMENT PRIMARY KEY,
+    event_id          VARCHAR(64)  NOT NULL,
     request_id        VARCHAR(64)  NOT NULL,
     ts                BIGINT       NOT NULL,
     tenant_id         VARCHAR(64)  NOT NULL,
@@ -13,5 +14,7 @@ CREATE TABLE IF NOT EXISTS usage_log (
     status            VARCHAR(16)  NOT NULL,
     cache_status      VARCHAR(16),
     estimated         BOOLEAN      NOT NULL,
-    INDEX idx_usage_ts_tenant (ts, tenant_id)
+    UNIQUE KEY uk_usage_event_id (event_id),
+    INDEX idx_usage_ts_tenant (ts, tenant_id),
+    INDEX idx_usage_request_id (request_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;

@@ -5,6 +5,7 @@ import io.relaygate.metrics.GatewayMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -23,6 +24,7 @@ import java.util.concurrent.TimeUnit;
  * For multi-node production the queue can be swapped for Kafka / RocketMQ (same event, durable across restarts).
  */
 @Component
+@DependsOn("usageSchemaMigrator")
 public class UsageRecorder implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(UsageRecorder.class);
 
@@ -69,23 +71,40 @@ public class UsageRecorder implements SmartLifecycle {
         }
     }
 
-    private void flush(List<UsageEvent> batch) {
-        for (int attempt = 1; ; attempt++) {
+    /**
+     * Flushes a batch, immediately counting confirmed inserted/duplicate rows and retrying only unresolved events.
+     * Note: when all retries fail due to an ambiguous error (e.g. socket timeout), {@code usage.failed} and
+     * {@code usage.dropped} indicate abandoned/unconfirmed events rather than guaranteed non-insertion.
+     */
+    void flush(List<UsageEvent> batch) {
+        List<UsageEvent> remaining = batch;
+        for (int attempt = 1; !remaining.isEmpty(); attempt++) {
             try {
-                repository.insertBatch(batch);
-                metrics.usageWritten(batch.size());
-                return;
-            } catch (RuntimeException ex) {
+                UsageRepository.BatchOutcome outcome = repository.insertBatchDetailed(remaining);
+                if (outcome.inserted() > 0) metrics.usageWritten(outcome.inserted());
+                if (outcome.duplicates() > 0) metrics.usageDuplicated(outcome.duplicates());
+                if (outcome.failed().isEmpty()) return;
+
+                remaining = outcome.failed().stream().map(UsageRepository.FailedEvent::event).toList();
+                RuntimeException sampleError = outcome.failed().get(0).error();
                 if (attempt >= 3) {
-                    log.error("dropping {} usage events after {} attempts", batch.size(), attempt, ex);
-                    for (int i = 0; i < batch.size(); i++) metrics.usageDropped();
+                    log.error("dropping {} failed usage events after {} attempts", remaining.size(), attempt, sampleError);
+                    metrics.usageFailed(remaining.size());
+                    for (int i = 0; i < remaining.size(); i++) metrics.usageDropped();
                     return;
                 }
-                try {
-                    Thread.sleep(200L * attempt);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+            } catch (RuntimeException ex) {
+                if (attempt >= 3) {
+                    log.error("dropping {} usage events after {} failed attempts", remaining.size(), attempt, ex);
+                    metrics.usageFailed(remaining.size());
+                    for (int i = 0; i < remaining.size(); i++) metrics.usageDropped();
+                    return;
                 }
+            }
+            try {
+                Thread.sleep(200L * attempt);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
             }
         }
     }
