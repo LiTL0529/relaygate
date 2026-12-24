@@ -21,6 +21,7 @@ public final class FakeUpstream implements AutoCloseable {
 
     public volatile Mode mode = Mode.OK;
     public volatile Duration chunkDelay = Duration.ZERO;
+    public volatile Duration firstContentDelay = Duration.ZERO;
     public volatile int repeat = 1;
     public final AtomicInteger hits = new AtomicInteger();
     /** TCP connections accepted, to verify the gateway's upstream pool reuses connections. */
@@ -46,6 +47,7 @@ public final class FakeUpstream implements AutoCloseable {
     public void reset() {
         mode = Mode.OK;
         chunkDelay = Duration.ZERO;
+        firstContentDelay = Duration.ZERO;
         repeat = 1;
         hits.set(0);
         lastBody = null;
@@ -86,6 +88,11 @@ public final class FakeUpstream implements AutoCloseable {
             frames.add("[DONE]");
             Flux<String> out = Flux.fromIterable(frames).map(f -> "data: " + f + "\n\n");
             if (!chunkDelay.isZero()) out = out.delayElements(chunkDelay);
+            if (!firstContentDelay.isZero()) {
+                out = out.index().concatMap(frame -> frame.getT1() == 1L
+                        ? Mono.delay(firstContentDelay).thenReturn(frame.getT2())
+                        : Mono.just(frame.getT2()));
+            }
             return res.header("Content-Type", "text/event-stream").sendString(out).then();
         });
     }

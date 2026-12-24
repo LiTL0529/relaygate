@@ -127,6 +127,9 @@ public class ChatService {
         DeploymentState ds = plan.get(i);
         ProviderProps provider = providers.provider(ds.deployment().providerId());
         AtomicBoolean emitted = new AtomicBoolean();
+        AtomicBoolean sawContent = new AtomicBoolean();
+        AtomicBoolean sawToolCall = new AtomicBoolean();
+        AtomicBoolean sawOutput = new AtomicBoolean();
         long start = System.nanoTime();
 
         return providers.adapterFor(provider).stream(provider, ds.deployment().model(), req)
@@ -136,11 +139,24 @@ public class ChatService {
                 .timeout(Mono.delay(firstTokenTimeout), c -> Mono.never())
                 .doOnSubscribe(s -> ds.inflight().incrementAndGet())
                 .doOnNext(c -> {
+                    long elapsed = System.nanoTime() - start;
                     if (emitted.compareAndSet(false, true)) {
-                        long ttft = System.nanoTime() - start;
-                        ds.recordTtft(ttft);
-                        metrics.ttft(provider.id(), ttft);
-                        st.onFirstChunk(ds, ttft);
+                        metrics.firstFrame(provider.id(), elapsed);
+                        st.onFirstFrame(ds, elapsed);
+                    }
+                    boolean content = c.hasContentDelta();
+                    boolean tool = c.hasToolCallDelta();
+                    if (content && sawContent.compareAndSet(false, true)) {
+                        metrics.firstContent(provider.id(), elapsed);
+                        st.onFirstContent(elapsed);
+                    }
+                    if (tool && sawToolCall.compareAndSet(false, true)) {
+                        metrics.firstToolCall(provider.id(), elapsed);
+                        st.onFirstToolCall(elapsed);
+                    }
+                    if ((content || tool) && sawOutput.compareAndSet(false, true)) {
+                        ds.recordTtft(elapsed);
+                        metrics.ttft(provider.id(), elapsed);
                     }
                 })
                 .doOnComplete(() -> ds.onSuccess(clock.millis()))
@@ -199,11 +215,12 @@ public class ChatService {
         long promptTokens = u != null ? u.promptTokens() : (st.anyChunk ? st.estimatedPrompt : 0);
         long completionTokens = u != null ? u.completionTokens() : st.completionCounter.tokens();
         long latencyNanos = System.nanoTime() - st.startNanos;
+        long ttftNanos = st.ttftNanos();
         DeploymentState d = st.servedBy;
         usage.record(new UsageEvent(clock.millis(), st.requestId, tenant.id(), req.model(),
                 d == null ? null : d.deployment().providerId(), d == null ? null : d.deployment().model(),
                 promptTokens, completionTokens,
-                st.ttftNanos < 0 ? -1 : st.ttftNanos / 1_000_000, latencyNanos / 1_000_000,
+                ttftNanos < 0 ? -1 : ttftNanos / 1_000_000, latencyNanos / 1_000_000,
                 status, lookup.status().name(), u == null));
         metrics.request(req.model(), status, latencyNanos);
         metrics.tokens(tenant.id(), promptTokens, completionTokens);

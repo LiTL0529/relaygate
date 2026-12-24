@@ -42,6 +42,25 @@ public class GatewayMetrics {
         return activeRequests.get();
     }
 
+    /** Time to first SSE frame received from upstream (including empty role frames). */
+    public void firstFrame(String provider, long nanos) {
+        timer("relaygate.upstream.first_frame", "provider", provider).record(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    /** Time to first non-empty delta.content chunk received from upstream. */
+    public void firstContent(String provider, long nanos) {
+        timer("relaygate.upstream.first_content", "provider", provider).record(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    /** Time to first non-empty delta.tool_calls chunk received from upstream. */
+    public void firstToolCall(String provider, long nanos) {
+        timer("relaygate.upstream.first_tool_call", "provider", provider).record(nanos, TimeUnit.NANOSECONDS);
+    }
+
+    /**
+     * Time to first meaningful output token (first non-empty content or first tool call delta, whichever arrives
+     * first). This is the same definition used by routing EWMA and {@code usage_log.ttft_ms}.
+     */
     public void ttft(String provider, long nanos) {
         timer("relaygate.upstream.ttft", "provider", provider).record(nanos, TimeUnit.NANOSECONDS);
     }

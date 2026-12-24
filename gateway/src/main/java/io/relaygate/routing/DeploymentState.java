@@ -11,7 +11,10 @@ public final class DeploymentState {
     private final Deployment deployment;
     private final CircuitBreaker breaker;
     private final AtomicInteger inflight = new AtomicInteger();
-    /** EWMA of time-to-first-token in microseconds, stored as double bits; negative = no sample yet. */
+    /**
+     * EWMA of time-to-first-output-token (first non-empty content or first tool call delta, excluding empty role
+     * frames) in microseconds, stored as double bits; negative = no sample yet.
+     */
     private final AtomicLong ewmaTtftBits = new AtomicLong(Double.doubleToLongBits(-1));
     private final LongAdder successes = new LongAdder();
     private final LongAdder failures = new LongAdder();

@@ -12,8 +12,9 @@
 
 | 环境变量 / `POST /mock/config` 字段 | 含义 | 默认 |
 |---|---|---|
-| `MOCK_TTFT_MS` / `ttftMs` | 首 token 延迟 | 200 |
-| `MOCK_JITTER_MS` / `jitterMs` | 首 token 随机抖动 | 50 |
+| `MOCK_TTFT_MS` / `ttftMs` | 首帧延迟（含开头空 role 帧） | 200 |
+| `MOCK_JITTER_MS` / `jitterMs` | 首帧随机抖动 | 50 |
+| `MOCK_FIRST_CONTENT_DELAY_MS` / `firstContentDelayMs` | 角色帧之后到首个正文 chunk 的额外延迟 | 0 |
 | `MOCK_TOKENS_PER_SECOND` / `tokensPerSecond` | 吐字速度 | 50 |
 | `MOCK_OUTPUT_TOKENS` / `outputTokens` | 每次回答的 token 数 | 100 |
 | `MOCK_TOKENS_PER_CHUNK` / `tokensPerChunk` | 每个 SSE chunk 打包几个 token | 1 |
@@ -23,11 +24,13 @@
 
 ## 为什么自己写压测器
 
-wrk、ab、k6 的 http 模块把响应当成一个整体，测不到 TTFT，维持上万条长连接的成本也高。`loadgen` 用 JDK HttpClient + 虚拟线程，每个并发一个虚拟线程，闭环发请求、逐行读 SSE，记录：
+wrk、ab、k6 的 http 模块把响应当成一个整体，测不到 TTFT，维持上万条长连接的成本也高。`loadgen` 用 JDK HttpClient + 虚拟线程，每个并发一个虚拟线程，闭环发请求、按 JSON 解析每条 SSE `data:` 帧，并分别记录：
 
-- TTFT：从发出请求到第一个带内容的 `data:` 帧
-- 总耗时：到 `[DONE]`
-- 没收到 `[DONE]` 的流计为 `incomplete_stream` 错误
+- `firstFrame`：从发出请求到第一个合法 SSE JSON 帧（含空 `role` 帧）
+- `TTFT`：到第一个非空 `choices[0].delta.content`（单列有效样本数 `ttftSamples`；纯工具调用等无正文响应计入 `noContentSamples`，**不用总耗时代替 TTFT**）
+- `firstTool`：到第一个非空 `choices[0].delta.tool_calls` 增量
+- `total`：读完整个响应流到 EOF 的总耗时
+- 流内包含顶层 `error` 对象、非法 JSON、缺少 `finish_reason` 或缺少 `[DONE]` 均计为错误（`stream_error` / `invalid_json` / `incomplete_stream`），不计入成功数和延迟分位数
 
 ```bash
 java -jar loadgen/target/relaygate-loadgen.jar --url http://<gateway>:8080/v1/chat/completions \

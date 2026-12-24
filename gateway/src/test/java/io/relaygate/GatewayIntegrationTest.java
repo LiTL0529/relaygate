@@ -1,6 +1,8 @@
 package io.relaygate;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.relaygate.common.Json;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +46,8 @@ class GatewayIntegrationTest {
         B.close();
     }
 
+    @Autowired
+    MeterRegistry meters;
     @Autowired
     WebTestClient web;
     @Autowired
@@ -133,6 +137,31 @@ class GatewayIntegrationTest {
     void includesUsageChunkWhenRequested() {
         List<String> data = streamData("sk-test", body("only-a", true, "hi", "\"stream_options\":{\"include_usage\":true}"), UUID.randomUUID().toString());
         assertThat(data.get(data.size() - 2)).contains("\"total_tokens\":18");
+    }
+
+    @Test
+    void separatesFirstFrameFromDelayedFirstContentInEndToEndStream() {
+        A.firstContentDelay = Duration.ofMillis(160);
+        String rid = UUID.randomUUID().toString();
+        double beforeFfMs = timerTotalMs("relaygate.upstream.first_frame", "a");
+        double beforeFcMs = timerTotalMs("relaygate.upstream.first_content", "a");
+
+        List<String> data = streamData("sk-test", body("only-a", true, "delayed content", null), rid);
+        assertThat(concatContent(data)).isEqualTo(FakeUpstream.CONTENT);
+        assertThat(usageStatus(rid)).isEqualTo("OK");
+
+        double deltaFfMs = timerTotalMs("relaygate.upstream.first_frame", "a") - beforeFfMs;
+        double deltaFcMs = timerTotalMs("relaygate.upstream.first_content", "a") - beforeFcMs;
+        assertThat(deltaFcMs - deltaFfMs).as("first_content must exceed first_frame by delayed gap").isGreaterThanOrEqualTo(110.0);
+
+        Long recordedTtftMs = jdbc.queryForObject("SELECT ttft_ms FROM usage_log WHERE request_id = ?", Long.class, rid);
+        assertThat(recordedTtftMs).as("usage_log.ttft_ms tracks first content, not empty role frame")
+                .isGreaterThanOrEqualTo(120L);
+    }
+
+    private double timerTotalMs(String name, String provider) {
+        Timer t = meters.find(name).tag("provider", provider).timer();
+        return t == null ? 0.0 : t.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     @Test

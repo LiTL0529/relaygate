@@ -28,10 +28,21 @@ ChatHandler.completions
 
 ### "首包"是故障转移的分界线
 
-- **首包之前**（连接失败、上游返回 5xx / 429、首 token 超时）：客户端什么都还没收到，换一个部署重试对它完全透明。
-- **首包之后**：已经把半个回答发给了客户端，换上游会把两个不同的回答拼在一起。所以不切换，而是发一个 OpenAI 格式的 `error` 事件后结束流。
+- **首包之前**（连接失败、上游返回 5xx / 429、首包超时）：客户端什么都还没收到，换一个部署重试对它完全透明。
+- **首包之后**：已经向下游写出响应头和第一帧（包括开头的空 `role` 帧或正文片段），此时换上游会把两个不同回答拼在一起。所以禁止切换，而是发一个 OpenAI 格式的 `error` 事件后结束流。
 
 这个边界在代码里是 `attempt()` 中的 `emitted` 标志。
+
+### 首帧、首字与 TTFT 指标口径
+
+OpenAI 和 Anthropic 流式响应通常会先发一个不含正文的开场帧（如 `{"delta":{"role":"assistant","content":""}}`），之后才产出真正的文本或工具调用增量。如果把首帧直接当成 TTFT，会让“秒回空 role 帧再思考很久”的上游在延迟统计和路由评分里显得虚假地快。网关因此将上游延迟拆成四项指标：
+
+| 指标 / 字段 | 触发时机 | 用途 |
+|---|---|---|
+| `relaygate.upstream.first_frame` | 上游首个 SSE chunk 到达（含空 `role` 帧） | 观测连接建立与首帧响应；同时触发 `emitted=true` 锁死故障转移边界 |
+| `relaygate.upstream.first_content` | 首个非空 `delta.content` 到达 | 观测纯正文首字延迟（纯工具调用不记录） |
+| `relaygate.upstream.first_tool_call` | 首个非空 `delta.tool_calls` 增量到达 | 观测工具调用首包延迟 |
+| `relaygate.upstream.ttft` | 首个有效输出（`first_content` 或 `first_tool_call` 先到者） | 统一作为**路由 EWMA**（`DeploymentState.ewmaTtftMillis`）与 **数据库 `usage_log.ttft_ms`** 的写入值；若流结束前无任何正文或工具增量，不更新 EWMA，`ttft_ms` 记 `-1` |
 
 还有一个细节：首包之前的错误要能返回**正确的 HTTP 状态码**（429、502、503），而不是 `200` 加一个错误事件。WebFlux 的 `writeAndFlushWith` 内部用 `ChannelSendOperator` 推迟提交响应头，直到第一个元素到达；如果第一个信号就是错误，响应还没提交，`GatewayErrorHandler` 可以改写状态码和响应体。所以流式响应写的是 `ServerResponse.ok()`，客户端在全部上游都失败时拿到的却是 `502`，集成测试 `allDeploymentsDownReturns502BeforeCommittingTheStream` 验证了这一点。
 
