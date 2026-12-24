@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** A scriptable upstream for tests: OpenAI chat, Anthropic messages and embeddings on one port. */
 public final class FakeUpstream implements AutoCloseable {
-    public enum Mode {OK, TOOL_CALL, ERROR_500, ERROR_400, HANG}
+    public enum Mode {OK, TRUNCATED, EMPTY, DONE_ONLY, TOOL_CALL, ERROR_500, ERROR_400, HANG}
 
     public volatile Mode mode = Mode.OK;
     public volatile Duration chunkDelay = Duration.ZERO;
@@ -83,7 +83,8 @@ public final class FakeUpstream implements AutoCloseable {
                 frames.add("{\"id\":\"fake\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"" + model
                         + "\",\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}");
             }
-            frames.add("[DONE]");
+            if (mode == Mode.EMPTY || mode == Mode.DONE_ONLY) frames.clear();
+            if (mode != Mode.TRUNCATED && mode != Mode.EMPTY) frames.add("[DONE]");
             Flux<String> out = Flux.fromIterable(frames).map(f -> "data: " + f + "\n\n");
             if (!chunkDelay.isZero()) out = out.delayElements(chunkDelay);
             return res.header("Content-Type", "text/event-stream").sendString(out).then();
@@ -105,7 +106,7 @@ public final class FakeUpstream implements AutoCloseable {
             }
             events.add(ev("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"));
             events.add(ev("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}"));
-            events.add(ev("message_stop", "{\"type\":\"message_stop\"}"));
+            if (mode != Mode.TRUNCATED) events.add(ev("message_stop", "{\"type\":\"message_stop\"}"));
             return res.header("Content-Type", "text/event-stream").sendString(Flux.fromIterable(events)).then();
         });
     }

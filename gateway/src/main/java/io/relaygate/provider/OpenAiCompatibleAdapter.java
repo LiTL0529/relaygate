@@ -38,16 +38,28 @@ public class OpenAiCompatibleAdapter implements ProviderAdapter {
                     }
                     return resp.bodyToFlux(SSE);
                 })
-                // filter, not takeWhile: cancelling on [DONE] would abort the HTTP body before its final chunk is
-                // read, and reactor-netty then closes the connection instead of returning it to the pool. Under
-                // load that turns every request into a new TCP handshake and piles up TIME_WAIT sockets.
-                .filter(sse -> sse.data() != null && !sse.data().isBlank() && !"[DONE]".equals(sse.data().trim()))
-                .map(sse -> {
-                    ChatChunk chunk = ChatChunk.parse(sse.data());
-                    if (chunk.json().has("error")) {
-                        throw new UpstreamException(502, sse.data());
-                    }
-                    return chunk;
-                });
+                .transformDeferred(OpenAiCompatibleAdapter::decode);
+    }
+
+    // 每个订阅独享标记。收到 [DONE] 后仍读完 HTTP 响应体，让连接正常回池。
+    private static Flux<ChatChunk> decode(Flux<ServerSentEvent<String>> events) {
+        class Progress { boolean finished, done; }
+        Progress state = new Progress();
+        return events.<ChatChunk>handle((event, sink) -> {
+            String data = event.data();
+            if (data == null || data.isBlank()) return;
+            if (state.done) throw new UpstreamException(502, "unexpected data after [DONE]");
+            if ("[DONE]".equals(data.trim())) {
+                state.done = true;
+                return;
+            }
+            ChatChunk chunk = ChatChunk.parse(data);
+            if (chunk.json().has("error")) throw new UpstreamException(502, data);
+            if (chunk.json().at("/choices/0/finish_reason").isTextual()
+                    && !chunk.json().at("/choices/0/finish_reason").asText().isBlank()) state.finished = true;
+            sink.next(chunk);
+        }).onErrorMap(IllegalArgumentException.class, e -> new UpstreamException(502, "invalid upstream JSON"))
+          .concatWith(Flux.defer(() -> state.done && state.finished
+                  ? Flux.empty() : Flux.error(new UpstreamException(502, "incomplete OpenAI stream"))));
     }
 }

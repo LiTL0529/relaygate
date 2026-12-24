@@ -165,8 +165,15 @@ public final class AnthropicTranslator {
         private long outputTokens;
         private final Map<Integer, Integer> blockToToolIndex = new HashMap<>();
         private int nextToolIndex;
+        private boolean finished;
+        private boolean stopped;
+
+        boolean complete() {
+            return finished && stopped;
+        }
 
         public List<ChatChunk> onEvent(String eventName, String data) {
+            if (stopped) throw new UpstreamException(502, "unexpected event after message_stop");
             JsonNode j = Json.read(data);
             String type = j.path("type").asText(eventName == null ? "" : eventName);
             List<ChatChunk> out = new ArrayList<>(1);
@@ -224,9 +231,14 @@ public final class AnthropicTranslator {
                     JsonNode u = j.path("usage");
                     if (u.has("output_tokens")) outputTokens = u.get("output_tokens").asLong();
                     String stop = j.path("delta").path("stop_reason").asText(null);
-                    if (stop != null) out.add(chunk(Json.object(), mapStopReason(stop)));
+                    if (stop != null && !stop.isBlank()) {
+                        finished = true;
+                        out.add(chunk(Json.object(), mapStopReason(stop)));
+                    }
                 }
                 case "message_stop" -> {
+                    stopped = true;
+                    if (!finished) throw new UpstreamException(502, "missing Anthropic stop_reason");
                     ObjectNode n = header();
                     n.putArray("choices");
                     n.set("usage", new Usage(inputTokens, outputTokens).toJson());

@@ -41,7 +41,10 @@ public class AnthropicAdapter implements ProviderAdapter {
                         return resp.bodyToFlux(OpenAiCompatibleAdapter.SSE);
                     })
                     .filter(sse -> sse.data() != null && !sse.data().isBlank())
-                    .concatMapIterable(sse -> translator.onEvent(sse.event(), sse.data()));
+                    .concatMapIterable(sse -> translator.onEvent(sse.event(), sse.data()))
+                    .onErrorMap(IllegalArgumentException.class, e -> new UpstreamException(502, "invalid upstream JSON"))
+                    .concatWith(Flux.defer(() -> translator.complete()
+                            ? Flux.empty() : Flux.error(new UpstreamException(502, "incomplete Anthropic stream"))));
         });
     }
 }
