@@ -17,7 +17,12 @@ final class RequestState {
     final TokenEstimator.Counter completionCounter = new TokenEstimator.Counter();
 
     volatile DeploymentState servedBy;
-    volatile long ttftNanos = -1;
+    /** Upstream first SSE chunk latency (including empty role frames). */
+    volatile long firstFrameNanos = -1;
+    /** Upstream first non-empty delta.content latency. */
+    volatile long firstContentNanos = -1;
+    /** Upstream first non-empty delta.tool_calls latency. */
+    volatile long firstToolCallNanos = -1;
     volatile Usage usage;
     volatile boolean anyChunk;
 
@@ -28,9 +33,28 @@ final class RequestState {
         this.aggregator = aggregate ? new ChunkAggregator() : null;
     }
 
-    void onFirstChunk(DeploymentState d, long ttft) {
+    void onFirstFrame(DeploymentState d, long nanos) {
         servedBy = d;
-        ttftNanos = ttft;
+        firstFrameNanos = nanos;
+    }
+
+    void onFirstContent(long nanos) {
+        if (firstContentNanos < 0) firstContentNanos = nanos;
+    }
+
+    void onFirstToolCall(long nanos) {
+        if (firstToolCallNanos < 0) firstToolCallNanos = nanos;
+    }
+
+    /**
+     * Time to first meaningful output token (first non-empty content or first tool call delta, whichever arrives
+     * first), or -1 if the stream never emitted content or tool deltas. Persisted to {@code usage_log.ttft_ms}.
+     */
+    long ttftNanos() {
+        if (firstContentNanos >= 0 && firstToolCallNanos >= 0) {
+            return Math.min(firstContentNanos, firstToolCallNanos);
+        }
+        return firstContentNanos >= 0 ? firstContentNanos : firstToolCallNanos;
     }
 
     void onChunk(ChatChunk c) {

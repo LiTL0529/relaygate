@@ -119,12 +119,27 @@
         {
           "refId": "A",
           "expr": "histogram_quantile(0.5, sum by (le, provider) (rate(relaygate_upstream_ttft_seconds_bucket[1m])))",
-          "legendFormat": "p50 {{provider}}"
+          "legendFormat": "ttft p50 {{provider}}"
         },
         {
           "refId": "B",
           "expr": "histogram_quantile(0.99, sum by (le, provider) (rate(relaygate_upstream_ttft_seconds_bucket[1m])))",
-          "legendFormat": "p99 {{provider}}"
+          "legendFormat": "ttft p99 {{provider}}"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.5, sum by (le, provider) (rate(relaygate_upstream_first_frame_seconds_bucket[1m])))",
+          "legendFormat": "first_frame p50 {{provider}}"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.5, sum by (le, provider) (rate(relaygate_upstream_first_content_seconds_bucket[1m])))",
+          "legendFormat": "first_content p50 {{provider}}"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.5, sum by (le, provider) (rate(relaygate_upstream_first_tool_call_seconds_bucket[1m])))",
+          "legendFormat": "first_tool p50 {{provider}}"
         }
       ]
     },

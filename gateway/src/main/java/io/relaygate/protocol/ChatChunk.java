@@ -23,9 +23,21 @@ public record ChatChunk(String data, JsonNode json) {
         return content.isTextual() ? content.asText() : null;
     }
 
+    /** True when delta.content contains at least one character (excludes empty role-only opening frames). */
+    public boolean hasContentDelta() {
+        String text = deltaText();
+        return text != null && !text.isEmpty();
+    }
+
     public JsonNode toolCallsDelta() {
         JsonNode tc = json.path("choices").path(0).path("delta").path("tool_calls");
         return tc.isArray() ? tc : null;
+    }
+
+    /** True when delta.tool_calls contains at least one tool-call delta entry. */
+    public boolean hasToolCallDelta() {
+        JsonNode tc = toolCallsDelta();
+        return tc != null && !tc.isEmpty();
     }
 
     public Usage usage() {

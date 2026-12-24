@@ -1,5 +1,10 @@
 package io.relaygate.loadgen;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,19 +22,27 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 
 /**
  * Closed-loop load generator for streaming chat completions.
  * <p>
- * Each of {@code concurrency} virtual threads sends a request, reads the SSE stream to the end, records
- * time-to-first-token (first {@code data:} frame carrying content) and total latency, then immediately sends the
- * next one. Generic HTTP tools (wrk, ab, k6 http) only see the response as a whole, so they cannot measure TTFT
- * or hold thousands of long-lived streams cheaply.
+ * Each of {@code concurrency} virtual threads sends a request, parses each SSE JSON frame, and records:
+ * <ul>
+ *   <li>{@code firstFrame}: first valid SSE JSON chunk (including empty role frames)</li>
+ *   <li>{@code ttft}: first non-empty {@code choices[0].delta.content} (never falls back to total latency)</li>
+ *   <li>{@code firstToolCall}: first non-empty {@code choices[0].delta.tool_calls}</li>
+ *   <li>{@code noContentSamples}: successful streams with no non-empty text content (e.g. pure tool calls)</li>
+ *   <li>{@code total}: full end-to-end request latency</li>
+ * </ul>
+ * Streams with in-stream {@code error} objects, invalid JSON, missing {@code finish_reason}, or missing
+ * {@code [DONE]} are counted as errors and excluded from latency percentiles.
  *
  * <pre>
  * java -jar relaygate-loadgen.jar --url http://host:8080/v1/chat/completions --key sk-relaygate-demo \
@@ -37,6 +50,7 @@ import java.util.concurrent.atomic.LongAdder;
  * </pre>
  */
 public final class LoadGen {
+    static final ObjectMapper MAPPER = new ObjectMapper();
 
     public static void main(String[] args) throws Exception {
         Map<String, String> a = parse(args);
@@ -76,6 +90,10 @@ public final class LoadGen {
                   boolean stream, int maxTokens, String prompt, double temperature, String out) {
     }
 
+    record StreamOutcome(boolean ok, String errorKind, long firstFrameNanos, long firstContentNanos,
+                         long firstToolCallNanos, int chunks) {
+    }
+
     private final Config cfg;
     private final HttpClient client;
     private final Stats stats = new Stats();
@@ -90,11 +108,20 @@ public final class LoadGen {
                 .build();
     }
 
-    void run() throws Exception {
-        String body = """
-                {"model":%s,"stream":%s,"max_tokens":%d,"temperature":%s,%s"messages":[{"role":"user","content":%s}]}"""
-                .formatted(quote(cfg.model()), cfg.stream(), cfg.maxTokens(), cfg.temperature(),
-                        cfg.stream() ? "\"stream_options\":{\"include_usage\":true}," : "", quote(cfg.prompt()));
+    Stats run() throws Exception {
+        ObjectNode bodyNode = MAPPER.createObjectNode()
+                .put("model", cfg.model())
+                .put("stream", cfg.stream())
+                .put("max_tokens", cfg.maxTokens())
+                .put("temperature", cfg.temperature());
+        if (cfg.stream()) {
+            bodyNode.putObject("stream_options").put("include_usage", true);
+        }
+        bodyNode.putArray("messages").addObject()
+                .put("role", "user")
+                .put("content", cfg.prompt());
+        String body = MAPPER.writeValueAsString(bodyNode);
+
         HttpRequest request = HttpRequest.newBuilder(URI.create(cfg.url()))
                 .header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + cfg.key())
@@ -118,10 +145,11 @@ public final class LoadGen {
             workers.awaitTermination(cfg.duration().toSeconds() + cfg.rampup().toSeconds() + 600, TimeUnit.SECONDS);
         }
         reporter.interrupt();
-        double seconds = cfg.duration().toNanos() / 1e9;
+        double seconds = Math.max(1e-6, cfg.duration().toNanos() / 1e9);
         String summary = stats.summary(seconds, cfg);
         System.out.println(summary);
         if (cfg.out() != null) Files.writeString(Path.of(cfg.out()), stats.json(seconds, cfg));
+        return stats;
     }
 
     private void worker(HttpRequest request, long startAt, long deadline, long measureFrom) {
@@ -140,35 +168,28 @@ public final class LoadGen {
                     if (resp.statusCode() == 429) sleepUntil(System.nanoTime() + 200_000_000L);
                     continue;
                 }
-                long ttft = -1;
-                int chunks = 0;
-                boolean done = !cfg.stream();
-                try (BufferedReader r = new BufferedReader(new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = r.readLine()) != null) {
-                        if (!cfg.stream()) {
-                            continue;
-                        }
-                        if (!line.startsWith("data:")) continue;
-                        String data = line.substring(5).trim();
-                        if (data.equals("[DONE]")) {
-                            done = true;
-                            break;
-                        }
-                        if (data.contains("\"error\"")) break;
-                        if (ttft < 0 && data.contains("\"content\":\"") && !data.contains("\"content\":\"\"")) {
-                            ttft = System.nanoTime() - t0;
-                        }
-                        chunks++;
+                if (!cfg.stream()) {
+                    String payload;
+                    try (InputStream in = resp.body()) {
+                        payload = new String(in.readAllBytes(), StandardCharsets.UTF_8);
                     }
+                    long total = System.nanoTime() - t0;
+                    if (!measure) continue;
+                    handleNonStream(payload, total);
+                    continue;
+                }
+
+                StreamOutcome outcome;
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(resp.body(), StandardCharsets.UTF_8))) {
+                    outcome = parseStream(r, t0, System::nanoTime);
                 }
                 long total = System.nanoTime() - t0;
                 if (!measure) continue;
-                if (!done) {
-                    stats.error("incomplete_stream");
+                if (!outcome.ok()) {
+                    stats.error(outcome.errorKind());
                     continue;
                 }
-                stats.ok(cfg.stream() ? (ttft < 0 ? total : ttft) : total, total, chunks);
+                stats.okStream(outcome, total);
             } catch (IOException e) {
                 if (measure) stats.error(e.getClass().getSimpleName());
                 sleepUntil(System.nanoTime() + 100_000_000L);
@@ -179,6 +200,101 @@ public final class LoadGen {
                 active.decrementAndGet();
             }
         }
+    }
+
+    private void handleNonStream(String payload, long totalNanos) {
+        JsonNode root;
+        try {
+            root = MAPPER.readTree(payload);
+        } catch (JsonProcessingException e) {
+            stats.error("invalid_json");
+            return;
+        }
+        if (root == null || !root.isObject()) {
+            stats.error("invalid_json");
+            return;
+        }
+        if (root.has("error") && !root.get("error").isNull()) {
+            stats.error("response_error");
+            return;
+        }
+        JsonNode msg = root.path("choices").path(0).path("message");
+        boolean hasContent = msg.path("content").isTextual() && !msg.path("content").asText().isEmpty();
+        stats.okNonStream(totalNanos, hasContent);
+    }
+
+    /**
+     * Parses an OpenAI-compatible SSE stream by JSON fields, draining to EOF so HTTP/1.1 keep-alive connections
+     * remain reusable.
+     */
+    static StreamOutcome parseStream(BufferedReader reader, long startNanos, LongSupplier nanoClock) throws IOException {
+        long firstFrame = -1;
+        long firstContent = -1;
+        long firstToolCall = -1;
+        int chunks = 0;
+        boolean sawDone = false;
+        boolean sawFinishReason = false;
+        String errorKind = null;
+
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (!line.startsWith("data:")) continue;
+            String data = line.substring(5).trim();
+            if (data.isEmpty()) continue;
+
+            if (sawDone) {
+                if (errorKind == null) errorKind = "trailing_data_after_done";
+                continue;
+            }
+            if ("[DONE]".equals(data)) {
+                sawDone = true;
+                continue;
+            }
+            if (errorKind != null) continue;
+
+            JsonNode root;
+            try {
+                root = MAPPER.readTree(data);
+            } catch (JsonProcessingException e) {
+                errorKind = "invalid_json";
+                continue;
+            }
+            if (root == null || !root.isObject()) {
+                errorKind = "invalid_json";
+                continue;
+            }
+            if (root.has("error") && !root.get("error").isNull()) {
+                errorKind = "stream_error";
+                continue;
+            }
+
+            long elapsed = Math.max(0L, nanoClock.getAsLong() - startNanos);
+            if (firstFrame < 0) firstFrame = elapsed;
+            chunks++;
+
+            JsonNode choice = root.path("choices").path(0);
+            JsonNode delta = choice.path("delta");
+            JsonNode content = delta.path("content");
+            if (firstContent < 0 && content.isTextual() && !content.asText().isEmpty()) {
+                firstContent = elapsed;
+            }
+            JsonNode toolCalls = delta.path("tool_calls");
+            if (firstToolCall < 0 && toolCalls.isArray() && !toolCalls.isEmpty()) {
+                firstToolCall = elapsed;
+            }
+            JsonNode finish = choice.path("finish_reason");
+            if (finish.isTextual() && !finish.asText().isBlank()) {
+                sawFinishReason = true;
+            }
+        }
+
+        if (errorKind != null) {
+            return new StreamOutcome(false, errorKind, firstFrame, firstContent, firstToolCall, chunks);
+        }
+        if (!sawDone || !sawFinishReason) {
+            return new StreamOutcome(false, "incomplete_stream", firstFrame, firstContent, firstToolCall, chunks);
+        }
+        return new StreamOutcome(true, null, firstFrame, firstContent, firstToolCall, chunks);
     }
 
     private void report(long start) {
@@ -206,15 +322,29 @@ public final class LoadGen {
         final LongAdder ok = new LongAdder();
         final LongAdder errors = new LongAdder();
         final LongAdder chunks = new LongAdder();
+        final LongAdder noContent = new LongAdder();
         private final Map<String, LongAdder> errorKinds = new HashMap<>();
+        private final LongList firstFrame = new LongList();
         private final LongList ttft = new LongList();
+        private final LongList firstToolCall = new LongList();
         private final LongList latency = new LongList();
 
-        void ok(long ttftNanos, long totalNanos, int chunkCount) {
+        void okStream(StreamOutcome outcome, long totalNanos) {
             ok.increment();
-            chunks.add(chunkCount);
+            chunks.add(outcome.chunks());
+            if (outcome.firstContentNanos() < 0) noContent.increment();
             synchronized (this) {
-                ttft.add(ttftNanos);
+                if (outcome.firstFrameNanos() >= 0) firstFrame.add(outcome.firstFrameNanos());
+                if (outcome.firstContentNanos() >= 0) ttft.add(outcome.firstContentNanos());
+                if (outcome.firstToolCallNanos() >= 0) firstToolCall.add(outcome.firstToolCallNanos());
+                latency.add(totalNanos);
+            }
+        }
+
+        void okNonStream(long totalNanos, boolean hasContent) {
+            ok.increment();
+            if (!hasContent) noContent.increment();
+            synchronized (this) {
                 latency.add(totalNanos);
             }
         }
@@ -224,32 +354,106 @@ public final class LoadGen {
             errorKinds.computeIfAbsent(kind, k -> new LongAdder()).increment();
         }
 
+        synchronized long firstFrameSamples() {
+            return firstFrame.size();
+        }
+
+        synchronized long ttftSamples() {
+            return ttft.size();
+        }
+
+        synchronized long firstToolCallSamples() {
+            return firstToolCall.size();
+        }
+
+        synchronized Map<String, Long> errorKindCounts() {
+            Map<String, Long> out = new TreeMap<>();
+            errorKinds.forEach((k, v) -> out.put(k, v.sum()));
+            return out;
+        }
+
+        synchronized double firstFrameP50Ms() {
+            return ms(p(firstFrame.sorted(), .5));
+        }
+
+        synchronized double ttftP50Ms() {
+            return ms(p(ttft.sorted(), .5));
+        }
+
+        synchronized double firstToolCallP50Ms() {
+            return ms(p(firstToolCall.sorted(), .5));
+        }
+
         synchronized String summary(double seconds, Config cfg) {
+            long[] ff = firstFrame.sorted();
             long[] t = ttft.sorted();
+            long[] tc = firstToolCall.sorted();
             long[] l = latency.sorted();
             StringBuilder sb = new StringBuilder();
             sb.append("\n================ summary ================\n");
-            sb.append(String.format(Locale.ROOT, "requests ok      : %d (%.1f req/s)%n", ok.sum(), ok.sum() / seconds));
-            sb.append(String.format(Locale.ROOT, "errors           : %d %s%n", errors.sum(), errorKinds));
-            sb.append(String.format(Locale.ROOT, "chunks/s         : %.0f%n", chunks.sum() / seconds));
-            sb.append(String.format(Locale.ROOT, "%s p50/p90/p99/max (ms): %s%n", cfg.stream() ? "TTFT   " : "latency", pct(t)));
-            sb.append(String.format(Locale.ROOT, "total  p50/p90/p99/max (ms): %s%n", pct(l)));
+            sb.append(String.format(Locale.ROOT, "requests ok           : %d (%.1f req/s)%n", ok.sum(), ok.sum() / seconds));
+            sb.append(String.format(Locale.ROOT, "errors                : %d %s%n", errors.sum(), errorKindCounts()));
+            if (cfg.stream()) {
+                sb.append(String.format(Locale.ROOT, "chunks/s              : %.0f%n", chunks.sum() / seconds));
+                sb.append(String.format(Locale.ROOT, "firstFrame (n=%d) p50/p90/p99/max (ms): %s%n", ff.length, pct(ff)));
+                sb.append(String.format(Locale.ROOT, "TTFT       (n=%d, no-content=%d) p50/p90/p99/max (ms): %s%n",
+                        t.length, noContent.sum(), pct(t)));
+                if (tc.length > 0) {
+                    sb.append(String.format(Locale.ROOT, "firstTool  (n=%d) p50/p90/p99/max (ms): %s%n", tc.length, pct(tc)));
+                }
+            }
+            sb.append(String.format(Locale.ROOT, "total      (n=%d) p50/p90/p99/max (ms): %s%n", l.length, pct(l)));
             return sb.toString();
         }
 
         synchronized String json(double seconds, Config cfg) {
+            long[] ff = firstFrame.sorted();
             long[] t = ttft.sorted();
+            long[] tc = firstToolCall.sorted();
             long[] l = latency.sorted();
-            return String.format(Locale.ROOT,
-                    "{\"concurrency\":%d,\"durationSec\":%.0f,\"stream\":%s,\"ok\":%d,\"errors\":%d,\"rps\":%.2f,\"chunksPerSec\":%.1f," +
-                            "\"ttftMs\":{\"p50\":%.1f,\"p90\":%.1f,\"p99\":%.1f,\"max\":%.1f}," +
-                            "\"totalMs\":{\"p50\":%.1f,\"p90\":%.1f,\"p99\":%.1f,\"max\":%.1f}}%n",
-                    cfg.concurrency(), seconds, cfg.stream(), ok.sum(), errors.sum(), ok.sum() / seconds, chunks.sum() / seconds,
-                    ms(p(t, .5)), ms(p(t, .9)), ms(p(t, .99)), ms(p(t, 1)),
-                    ms(p(l, .5)), ms(p(l, .9)), ms(p(l, .99)), ms(p(l, 1)));
+
+            ObjectNode root = MAPPER.createObjectNode();
+            root.put("concurrency", cfg.concurrency());
+            root.put("durationSec", Math.round(seconds));
+            root.put("stream", cfg.stream());
+            root.put("ok", ok.sum());
+            root.put("errors", errors.sum());
+            ObjectNode errObj = root.putObject("errorKinds");
+            errorKindCounts().forEach(errObj::put);
+            root.put("rps", round(ok.sum() / seconds, 2));
+            root.put("chunksPerSec", round(chunks.sum() / seconds, 1));
+
+            root.put("firstFrameSamples", ff.length);
+            setPctNode(root, "firstFrameMs", ff);
+            root.put("ttftSamples", t.length);
+            root.put("noContentSamples", noContent.sum());
+            setPctNode(root, "ttftMs", t);
+            root.put("firstToolCallSamples", tc.length);
+            setPctNode(root, "firstToolCallMs", tc);
+            root.put("totalSamples", l.length);
+            setPctNode(root, "totalMs", l);
+
+            try {
+                return MAPPER.writeValueAsString(root) + "\n";
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        private static void setPctNode(ObjectNode parent, String field, long[] sorted) {
+            if (sorted.length == 0) {
+                parent.putNull(field);
+                return;
+            }
+            ObjectNode n = parent.putObject(field);
+            n.put("p50", round(ms(p(sorted, .5)), 1));
+            n.put("p90", round(ms(p(sorted, .9)), 1));
+            n.put("p99", round(ms(p(sorted, .99)), 1));
+            n.put("max", round(ms(p(sorted, 1)), 1));
         }
 
         private static String pct(long[] v) {
+            if (v.length == 0) return "n/a";
             return String.format(Locale.ROOT, "%.1f / %.1f / %.1f / %.1f", ms(p(v, .5)), ms(p(v, .9)), ms(p(v, .99)), ms(p(v, 1)));
         }
 
@@ -262,6 +466,11 @@ public final class LoadGen {
         private static double ms(long nanos) {
             return nanos / 1e6;
         }
+
+        private static double round(double v, int digits) {
+            double scale = Math.pow(10, digits);
+            return Math.round(v * scale) / scale;
+        }
     }
 
     /** Growable primitive long array: millions of samples without boxing. */
@@ -272,6 +481,10 @@ public final class LoadGen {
         void add(long v) {
             if (n == a.length) a = java.util.Arrays.copyOf(a, n * 2);
             a[n++] = v;
+        }
+
+        int size() {
+            return n;
         }
 
         long[] sorted() {
@@ -318,20 +531,5 @@ public final class LoadGen {
             }
         }
         return m;
-    }
-
-    static String quote(String s) {
-        StringBuilder sb = new StringBuilder("\"");
-        for (char c : s.toCharArray()) {
-            switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> sb.append(c);
-            }
-        }
-        return sb.append('"').toString();
     }
 }

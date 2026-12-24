@@ -46,7 +46,7 @@ public class MockHandler {
             int n = outputTokens(body, s);
             long prompt = estimatePrompt(body);
             if (!body.path("stream").asBoolean(false)) {
-                return Mono.delay(Duration.ofMillis(ttft(s) + streamMillis(s, n))).flatMap(x -> {
+                return Mono.delay(Duration.ofMillis(ttft(s) + s.firstContentDelayMs() + streamMillis(s, n))).flatMap(x -> {
                     ObjectNode r = mapper.createObjectNode();
                     r.put("id", "chatcmpl-" + UUID.randomUUID());
                     r.put("object", "chat.completion");
@@ -64,10 +64,14 @@ public class MockHandler {
             String id = "chatcmpl-" + UUID.randomUUID();
             long created = Instant.now().getEpochSecond();
 
+            Flux<String> contentFrames = tokenChunks(s, n).map(range -> openAiChunk(id, created, model,
+                    mapper.createObjectNode().put("content", text(range[0], range[1])), null));
+            if (s.firstContentDelayMs() > 0) {
+                contentFrames = contentFrames.delaySubscription(Duration.ofMillis(s.firstContentDelayMs()));
+            }
             Flux<String> frames = Flux.concat(
                     Mono.just(openAiChunk(id, created, model, mapper.createObjectNode().put("role", "assistant").put("content", ""), null)),
-                    tokenChunks(s, n).map(range -> openAiChunk(id, created, model,
-                            mapper.createObjectNode().put("content", text(range[0], range[1])), null)),
+                    contentFrames,
                     Mono.just(openAiChunk(id, created, model, mapper.createObjectNode(), "stop")),
                     includeUsage ? Mono.fromSupplier(() -> {
                         ObjectNode u = header(id, created, model);
@@ -112,13 +116,17 @@ public class MockHandler {
                     new String[]{"message_delta", write(delta)},
                     new String[]{"message_stop", "{\"type\":\"message_stop\"}"});
 
+            Flux<String[]> contentEvents = tokenChunks(s, n).map(r -> {
+                ObjectNode d = mapper.createObjectNode().put("type", "content_block_delta").put("index", 0);
+                d.putObject("delta").put("type", "text_delta").put("text", text(r[0], r[1]));
+                return new String[]{"content_block_delta", write(d)};
+            });
+            if (s.firstContentDelayMs() > 0) {
+                contentEvents = contentEvents.delaySubscription(Duration.ofMillis(s.firstContentDelayMs()));
+            }
             Flux<String[]> events = Flux.concat(
                     Flux.fromIterable(head),
-                    tokenChunks(s, n).map(r -> {
-                        ObjectNode d = mapper.createObjectNode().put("type", "content_block_delta").put("index", 0);
-                        d.putObject("delta").put("type", "text_delta").put("text", text(r[0], r[1]));
-                        return new String[]{"content_block_delta", write(d)};
-                    }),
+                    contentEvents,
                     Flux.fromIterable(tail));
             return sseNamed(events.delaySubscription(Duration.ofMillis(ttft(s))));
         });
@@ -172,6 +180,7 @@ public class MockHandler {
             MockSettings next = new MockSettings(
                     patch.path("ttftMs").asLong(cur.ttftMs()),
                     patch.path("jitterMs").asLong(cur.jitterMs()),
+                    Math.max(0, patch.path("firstContentDelayMs").asLong(cur.firstContentDelayMs())),
                     patch.path("tokensPerSecond").asDouble(cur.tokensPerSecond()),
                     patch.path("outputTokens").asInt(cur.outputTokens()),
                     Math.max(1, patch.path("tokensPerChunk").asInt(cur.tokensPerChunk())),
