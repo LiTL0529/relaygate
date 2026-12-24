@@ -53,7 +53,9 @@ public record RelayGateProperties(
 
     public record ExactCacheProps(@DefaultValue("true") boolean enabled,
                                   @DefaultValue("10m") Duration ttl,
-                                  @DefaultValue("10000") long maxEntries) {
+                                  @DefaultValue("10000") long maxEntries,
+                                  @DefaultValue("1024") int maxInFlightKeys,
+                                  @DefaultValue("120s") Duration coalesceTimeout) {
     }
 
     public record SemanticCacheProps(@DefaultValue("false") boolean enabled,

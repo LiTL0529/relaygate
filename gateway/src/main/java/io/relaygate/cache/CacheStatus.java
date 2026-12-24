@@ -5,7 +5,9 @@ public enum CacheStatus {
     SKIP,
     MISS,
     HIT,
-    SEMANTIC_HIT;
+    SEMANTIC_HIT,
+    /** Non-stream request waited for and shared an identical in-flight upstream call. */
+    COALESCED;
 
     public boolean isHit() {
         return this == HIT || this == SEMANTIC_HIT;

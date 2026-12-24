@@ -1,7 +1,9 @@
 package io.relaygate.core;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.netty.channel.ConnectTimeoutException;
 import io.relaygate.auth.Tenant;
+import io.relaygate.cache.CacheKeys;
 import io.relaygate.cache.CacheLookup;
 import io.relaygate.cache.CacheMode;
 import io.relaygate.cache.CacheStatus;
@@ -9,10 +11,12 @@ import io.relaygate.cache.ResponseCache;
 import io.relaygate.common.GatewayException;
 import io.relaygate.common.UpstreamException;
 import io.relaygate.config.RelayGateProperties;
+import io.relaygate.config.RelayGateProperties.ExactCacheProps;
 import io.relaygate.config.RelayGateProperties.ProviderProps;
 import io.relaygate.metrics.GatewayMetrics;
 import io.relaygate.protocol.ChatChunk;
 import io.relaygate.protocol.ChatRequest;
+import io.relaygate.protocol.ChunkAggregator;
 import io.relaygate.protocol.CompletionReplayer;
 import io.relaygate.protocol.TokenEstimator;
 import io.relaygate.protocol.Usage;
@@ -26,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
@@ -61,6 +66,8 @@ public class ChatService {
     private final int defaultMaxTokens;
     private final int maxAttempts;
     private final Duration firstTokenTimeout;
+    private final Duration coalesceTimeout;
+    private final RequestCoalescer coalescer;
 
     public ChatService(ModelRouter router, ProviderRegistry providers, RateLimiter limiter, ResponseCache cache,
                        UsageRecorder usage, GatewayMetrics metrics, Clock clock, RelayGateProperties props) {
@@ -74,6 +81,16 @@ public class ChatService {
         this.defaultMaxTokens = props.rateLimit().defaultMaxTokens();
         this.maxAttempts = props.upstream().maxAttempts();
         this.firstTokenTimeout = props.upstream().firstTokenTimeout();
+        ExactCacheProps exactProps = props.cache() == null ? null : props.cache().exact();
+        int maxInFlight = exactProps == null || exactProps.maxInFlightKeys() <= 0 ? 1024 : exactProps.maxInFlightKeys();
+        this.coalesceTimeout = exactProps == null || exactProps.coalesceTimeout() == null
+                ? Duration.ofSeconds(120) : exactProps.coalesceTimeout();
+        this.coalescer = new RequestCoalescer(maxInFlight);
+        metrics.gauge("relaygate.coalesce.inflight", this.coalescer, RequestCoalescer::activeCount);
+    }
+
+    RequestCoalescer coalescer() {
+        return coalescer;
     }
 
     public Mono<ChatResult> chat(Tenant tenant, ChatRequest req, CacheMode cacheMode, String requestId) {
@@ -84,11 +101,143 @@ public class ChatService {
                 recordCacheHit(tenant, req, lookup, requestId);
                 return new ChatResult(lookup.status(), Flux.fromIterable(CompletionReplayer.toChunks(lookup.completion())));
             }
-            return new ChatResult(lookup.status(), upstream(tenant, req, lookup, requestId));
+            return new ChatResult(lookup.status(), upstream(tenant, req, lookup, requestId, true));
         });
     }
 
-    private Flux<ChatChunk> upstream(Tenant tenant, ChatRequest req, CacheLookup lookup, String requestId) {
+    /**
+     * Non-stream completion path. Exact-cacheable requests with the same tenant and canonical exact key share a
+     * single aggregated upstream execution via {@link RequestCoalescer}; streaming, bypass, and non-cacheable
+     * requests remain independent.
+     */
+    public Mono<CompletionResult> chatCompletion(Tenant tenant, ChatRequest req, CacheMode cacheMode, String requestId) {
+        router.requireModel(req.model());
+        if (!cache.canExactCache(req, cacheMode)) {
+            return directCompletion(tenant, req, cacheMode, requestId);
+        }
+        String exactKey = CacheKeys.exactKey(tenant.id(), req);
+        return Mono.defer(() -> {
+            long startNanos = System.nanoTime();
+            RequestCoalescer.AcquireResult acquired = coalescer.acquireOrJoin(exactKey, () -> cache.getExactIfPresent(exactKey));
+            if (acquired instanceof RequestCoalescer.CacheHit hit) {
+                metrics.cache(CacheStatus.HIT.name());
+                recordCacheHit(tenant, req, CacheStatus.HIT, requestId);
+                return Mono.just(new CompletionResult(CacheStatus.HIT, hit.completion()));
+            }
+            if (acquired instanceof RequestCoalescer.Bypassed) {
+                metrics.coalesceBypassed();
+                log.debug("[{}] coalescer at capacity, bypassing for key {}", requestId, exactKey);
+                return directCompletionAfterExactMiss(tenant, req, exactKey, requestId);
+            }
+            if (acquired instanceof RequestCoalescer.Waiter waiter) {
+                return runCoalescedWaiter(tenant, req, exactKey, requestId, waiter.entry(), startNanos);
+            }
+            RequestCoalescer.Leader leader = (RequestCoalescer.Leader) acquired;
+            return runCoalescedLeader(tenant, req, exactKey, requestId, leader.entry());
+        });
+    }
+
+    private Mono<CompletionResult> directCompletion(Tenant tenant, ChatRequest req, CacheMode cacheMode, String requestId) {
+        return cache.lookup(tenant.id(), req, cacheMode).flatMap(lookup -> {
+            if (lookup.status() != CacheStatus.SKIP) metrics.cache(lookup.status().name());
+            if (lookup.status().isHit()) {
+                recordCacheHit(tenant, req, lookup, requestId);
+                return Mono.just(new CompletionResult(lookup.status(), lookup.completion()));
+            }
+            return aggregateUpstream(tenant, req, lookup, requestId)
+                    .map(c -> new CompletionResult(lookup.status(), c));
+        });
+    }
+
+    private Mono<CompletionResult> directCompletionAfterExactMiss(Tenant tenant, ChatRequest req, String exactKey, String requestId) {
+        return cache.lookupSemantic(tenant.id(), req, exactKey).flatMap(lookup -> {
+            metrics.cache(lookup.status().name());
+            if (lookup.status().isHit()) {
+                recordCacheHit(tenant, req, lookup, requestId);
+                return Mono.just(new CompletionResult(lookup.status(), lookup.completion()));
+            }
+            return aggregateUpstream(tenant, req, lookup, requestId)
+                    .map(c -> new CompletionResult(lookup.status(), c));
+        });
+    }
+
+    private Mono<ObjectNode> aggregateUpstream(Tenant tenant, ChatRequest req, CacheLookup lookup, String requestId) {
+        ChunkAggregator agg = new ChunkAggregator();
+        return upstream(tenant, req, lookup, requestId, false)
+                .doOnNext(agg::accept)
+                .then(Mono.fromSupplier(agg::toCompletion))
+                .doOnNext(c -> {
+                    if (lookup.storable()) cache.store(lookup, c);
+                });
+    }
+
+    private Mono<CompletionResult> runCoalescedLeader(Tenant tenant, ChatRequest req, String exactKey,
+                                                      String requestId, RequestCoalescer.InFlight entry) {
+        Mono<ObjectNode> work = cache.lookupSemantic(tenant.id(), req, exactKey)
+                .flatMap(lookup -> {
+                    if (lookup.status().isHit()) {
+                        entry.setLeaderStatus(lookup.status());
+                        metrics.cache(lookup.status().name());
+                        recordCacheHit(tenant, req, lookup, requestId);
+                        coalescer.complete(exactKey, entry, lookup.completion(), () -> {});
+                        return Mono.just(lookup.completion());
+                    }
+                    metrics.cache(CacheStatus.MISS.name());
+                    ChunkAggregator agg = new ChunkAggregator();
+                    return upstream(tenant, req, lookup, requestId, false)
+                            .doOnNext(agg::accept)
+                            .then(Mono.fromSupplier(agg::toCompletion))
+                            .doOnNext(completion -> coalescer.complete(
+                                    exactKey, entry, completion,
+                                    () -> cache.store(lookup, completion),
+                                    storeErr -> {
+                                        log.warn("[{}] cache store failed after coalescing: {}", requestId, storeErr.toString());
+                                        metrics.cacheStoreError();
+                                    }));
+                });
+
+        Mono<ObjectNode> guarded = coalesceTimeout != null && !coalesceTimeout.isZero() && !coalesceTimeout.isNegative()
+                ? work.timeout(coalesceTimeout) : work;
+        Disposable d = guarded.subscribe(
+                v -> {},
+                err -> coalescer.fail(exactKey, entry, mapCoalesceError(err)),
+                () -> {
+                    if (!entry.isDone()) {
+                        coalescer.fail(exactKey, entry, GatewayException.upstreamFailed(new IllegalStateException("empty completion")));
+                    }
+                });
+        entry.setUpstreamDisposable(d);
+
+        return entry.await(() -> coalescer.onSubscriberCancelled(exactKey, entry), coalesceTimeout)
+                .onErrorMap(TimeoutException.class, GatewayException::upstreamFailed)
+                .map(c -> new CompletionResult(entry.leaderStatus(), c.deepCopy()));
+    }
+
+    private Mono<CompletionResult> runCoalescedWaiter(Tenant tenant, ChatRequest req, String exactKey,
+                                                      String requestId, RequestCoalescer.InFlight entry,
+                                                      long startNanos) {
+        return entry.await(() -> coalescer.onSubscriberCancelled(exactKey, entry), coalesceTimeout)
+                .onErrorMap(TimeoutException.class, GatewayException::upstreamFailed)
+                .doFinally(sig -> {
+                    String status = switch (sig) {
+                        case ON_COMPLETE -> "OK";
+                        case CANCEL -> "CANCELLED";
+                        default -> "ERROR";
+                    };
+                    long latencyNanos = System.nanoTime() - startNanos;
+                    if ("OK".equals(status)) metrics.cache(CacheStatus.COALESCED.name());
+                    usage.record(new UsageEvent(clock.millis(), requestId, tenant.id(), req.model(), null, null,
+                            0, 0, 0, latencyNanos / 1_000_000, status, CacheStatus.COALESCED.name(), false));
+                    metrics.request(req.model(), status, latencyNanos);
+                })
+                .map(c -> new CompletionResult(CacheStatus.COALESCED, c.deepCopy()));
+    }
+
+    private static Throwable mapCoalesceError(Throwable err) {
+        return err instanceof GatewayException ? err : GatewayException.upstreamFailed(err);
+    }
+
+    private Flux<ChatChunk> upstream(Tenant tenant, ChatRequest req, CacheLookup lookup, String requestId, boolean cacheInFinish) {
         return Flux.defer(() -> {
             List<DeploymentState> plan = router.plan(req.model());
 
@@ -97,7 +246,7 @@ public class ChatService {
             long prompt = TokenEstimator.estimatePrompt(req);
             long reserve = prompt + req.maxTokens().orElse(defaultMaxTokens);
             if (tenant.limits().tpm() > 0) reserve = Math.min(reserve, tenant.limits().tpm());
-            RequestState st = new RequestState(requestId, prompt, reserve, lookup.storable());
+            RequestState st = new RequestState(requestId, prompt, reserve, cacheInFinish && lookup.storable());
 
             return limiter.acquire(tenant.id(), tenant.limits(), reserve).flatMapMany(decision -> {
                 if (!decision.allowed()) {
@@ -214,8 +363,12 @@ public class ChatService {
     }
 
     private void recordCacheHit(Tenant tenant, ChatRequest req, CacheLookup lookup, String requestId) {
+        recordCacheHit(tenant, req, lookup.status(), requestId);
+    }
+
+    private void recordCacheHit(Tenant tenant, ChatRequest req, CacheStatus status, String requestId) {
         // cache hits cost no upstream tokens: recorded for analytics, billed as zero
         usage.record(new UsageEvent(clock.millis(), requestId, tenant.id(), req.model(), null, null,
-                0, 0, 0, 0, "OK", lookup.status().name(), false));
+                0, 0, 0, 0, "OK", status.name(), false));
     }
 }

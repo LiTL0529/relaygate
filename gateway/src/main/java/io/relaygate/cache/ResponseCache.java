@@ -44,16 +44,33 @@ public class ResponseCache {
         if (exact != null) {
             key = CacheKeys.exactKey(tenant, req);
             ObjectNode hit = exact.getIfPresent(key);
-            if (hit != null) return Mono.just(CacheLookup.hit(CacheStatus.HIT, hit));
+            if (hit != null) return Mono.just(CacheLookup.hit(CacheStatus.HIT, hit.deepCopy()));
         }
-        String query = lastUserText(req);
-        if (semantic == null || embeddings == null || query == null) return Mono.just(CacheLookup.miss(key, null, null));
+        return lookupSemantic(tenant, req, key);
+    }
 
-        String exactKey = key;
+    /** True when exact caching is enabled and the request is eligible for exact caching / coalescing. */
+    public boolean canExactCache(ChatRequest req, CacheMode mode) {
+        return exact != null && cacheable(req, mode);
+    }
+
+    /** Direct exact-cache lookup returning a defensive copy to avoid shared mutation across callers. */
+    public ObjectNode getExactIfPresent(String exactKey) {
+        if (exact == null || exactKey == null) return null;
+        ObjectNode hit = exact.getIfPresent(exactKey);
+        return hit == null ? null : hit.deepCopy();
+    }
+
+    /** Semantic-only lookup used after an exact cache miss (or by a coalescing leader). */
+    public Mono<CacheLookup> lookupSemantic(String tenant, ChatRequest req, String exactKey) {
+        String query = lastUserText(req);
+        if (semantic == null || embeddings == null || query == null) {
+            return Mono.just(CacheLookup.miss(exactKey, null, null));
+        }
         String partition = CacheKeys.semanticPartition(tenant, req);
         return embeddings.embed(query)
                 .map(vec -> semantic.find(partition, vec, threshold)
-                        .map(c -> CacheLookup.hit(CacheStatus.SEMANTIC_HIT, c))
+                        .map(c -> CacheLookup.hit(CacheStatus.SEMANTIC_HIT, c.deepCopy()))
                         .orElseGet(() -> CacheLookup.miss(exactKey, partition, vec)))
                 .onErrorResume(e -> {
                     // the cache must never fail a request: degrade to exact-only
@@ -67,9 +84,10 @@ public class ResponseCache {
         if (!lookup.storable()) return;
         String finish = completion.path("choices").path(0).path("finish_reason").asText("");
         if (!"stop".equals(finish) && !"tool_calls".equals(finish)) return; // never cache truncated output
-        if (exact != null && lookup.exactKey() != null) exact.put(lookup.exactKey(), completion);
+        ObjectNode copy = completion.deepCopy();
+        if (exact != null && lookup.exactKey() != null) exact.put(lookup.exactKey(), copy);
         if (semantic != null && lookup.partition() != null && lookup.embedding() != null) {
-            semantic.put(lookup.partition(), lookup.embedding(), completion);
+            semantic.put(lookup.partition(), lookup.embedding(), copy);
         }
     }
 

@@ -222,6 +222,48 @@ class GatewayIntegrationTest {
     }
 
     @Test
+    void tenOverlappingNonStreamCacheableRequestsCoalesceIntoOneUpstreamCall() throws Exception {
+        A.chunkDelay = Duration.ofMillis(35);
+        String prompt = "coalesce-it-" + UUID.randomUUID();
+        String payload = body("only-a", false, prompt, "\"temperature\":0");
+        int workers = 10;
+
+        var barrier = new java.util.concurrent.CyclicBarrier(workers);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(workers);
+        try {
+            List<java.util.concurrent.Future<String>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < workers; i++) {
+                String rid = "it-coal-" + i + "-" + UUID.randomUUID();
+                futures.add(pool.submit(() -> {
+                    barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    var res = post("sk-test", payload, rid).exchange()
+                            .expectStatus().isOk()
+                            .expectBody().returnResult();
+                    assertThat(Json.read(new String(res.getResponseBody())).at("/choices/0/message/content").asText())
+                            .isEqualTo(FakeUpstream.CONTENT);
+                    return res.getResponseHeaders().getFirst("X-RelayGate-Cache");
+                }));
+            }
+            List<String> headers = new java.util.ArrayList<>();
+            for (var f : futures) headers.add(f.get(10, java.util.concurrent.TimeUnit.SECONDS));
+
+            assertThat(A.hits.get()).as("10 overlapping cold requests hit upstream once").isEqualTo(1);
+            assertThat(headers.stream().filter("MISS"::equals).count()).isEqualTo(1);
+            assertThat(headers.stream().filter("COALESCED"::equals).count()).isEqualTo(workers - 1);
+
+            // Subsequent warm round hits exact cache with 0 additional upstream calls.
+            for (int i = 0; i < workers; i++) {
+                post("sk-test", payload, UUID.randomUUID().toString()).exchange()
+                        .expectStatus().isOk()
+                        .expectHeader().valueEquals("X-RelayGate-Cache", "HIT");
+            }
+            assertThat(A.hits.get()).isEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void exactCacheServesRepeatedDeterministicRequests() {
         String b = body("only-a", false, "exact cache " + UUID.randomUUID(), "\"temperature\":0");
         post("sk-test", b, UUID.randomUUID().toString()).exchange().expectStatus().isOk().expectHeader().valueEquals("X-RelayGate-Cache", "MISS");

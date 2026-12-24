@@ -67,6 +67,14 @@ public class GatewayMetrics {
         counter("relaygate.cache", "result", result).increment();
     }
 
+    public void coalesceBypassed() {
+        counter("relaygate.coalesce.bypassed").increment();
+    }
+
+    public void cacheStoreError() {
+        counter("relaygate.cache.store.errors").increment();
+    }
+
     public void rateLimited(String tenant) {
         counter("relaygate.ratelimit.rejected", "tenant", tenant).increment();
     }
