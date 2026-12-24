@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * The request pipeline:
  * <pre>
- *   cache lookup -> plan deployments -> pre-deduct tokens -> try deployment #1 -> (fail before first chunk?) -> #2 ...
+ *   RPM check -> cache lookup -> plan deployments -> reserve TPM -> try deployment #1 -> (fail before first chunk?) -> #2 ...
  *                                                         \-> stream chunks to client
  *   finally: settle tokens, record usage, metrics, store in cache
  * </pre>
@@ -78,13 +78,23 @@ public class ChatService {
 
     public Mono<ChatResult> chat(Tenant tenant, ChatRequest req, CacheMode cacheMode, String requestId) {
         router.requireModel(req.model());
-        return cache.lookup(tenant.id(), req, cacheMode).map(lookup -> {
+        return checkEntryRpm(tenant).then(Mono.defer(() -> cache.lookup(tenant.id(), req, cacheMode).map(lookup -> {
             if (lookup.status() != CacheStatus.SKIP) metrics.cache(lookup.status().name());
             if (lookup.status().isHit()) {
                 recordCacheHit(tenant, req, lookup, requestId);
                 return new ChatResult(lookup.status(), Flux.fromIterable(CompletionReplayer.toChunks(lookup.completion())));
             }
             return new ChatResult(lookup.status(), upstream(tenant, req, lookup, requestId));
+        })));
+    }
+
+    private Mono<Void> checkEntryRpm(Tenant tenant) {
+        return limiter.acquireRequest(tenant.id(), tenant.limits()).flatMap(decision -> {
+            if (!decision.allowed()) {
+                metrics.rateLimited(tenant.id(), "rpm");
+                return Mono.error(GatewayException.rateLimited(decision.retryAfterMillis()));
+            }
+            return Mono.empty();
         });
     }
 
@@ -97,13 +107,13 @@ public class ChatService {
             long prompt = TokenEstimator.estimatePrompt(req);
             long reserve = prompt + req.maxTokens().orElse(defaultMaxTokens);
             if (tenant.limits().tpm() > 0) reserve = Math.min(reserve, tenant.limits().tpm());
-            RequestState st = new RequestState(requestId, prompt, reserve, lookup.storable());
 
-            return limiter.acquire(tenant.id(), tenant.limits(), reserve).flatMapMany(decision -> {
+            return limiter.acquireTokens(tenant.id(), tenant.limits(), reserve).flatMapMany(decision -> {
                 if (!decision.allowed()) {
-                    metrics.rateLimited(tenant.id());
+                    metrics.rateLimited(tenant.id(), "tpm");
                     return Flux.error(GatewayException.rateLimited(decision.retryAfterMillis()));
                 }
+                RequestState st = new RequestState(requestId, prompt, decision, lookup.storable());
                 metrics.requestStarted();
                 return attempt(plan, 0, req, st, null)
                         .doOnNext(st::onChunk)
@@ -189,11 +199,11 @@ public class ChatService {
             default -> "ERROR";
         };
         long billable = st.billableTokens();
-        long delta = billable - st.reserved;
-        if (delta != 0) {
-            limiter.adjust(tenant.id(), tenant.limits(), delta)
-                    .subscribe(null, e -> log.warn("[{}] settle failed: {}", st.requestId, e.toString()));
-        }
+        limiter.settleTokens(tenant.id(), tenant.limits(), st.tokenDecision, billable)
+                .subscribe(null, e -> {
+                    log.warn("[{}] settle failed: {}", st.requestId, e.toString());
+                    metrics.rateLimitSettleFailed(tenant.id());
+                });
 
         Usage u = st.usage;
         long promptTokens = u != null ? u.promptTokens() : (st.anyChunk ? st.estimatedPrompt : 0);

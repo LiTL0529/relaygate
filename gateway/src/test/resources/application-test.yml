@@ -3,6 +3,7 @@ relaygate:
   tenants:
     - { id: t1, keys: [ "sk-test" ], tpm: 1000000, rpm: 100000 }
     - { id: tiny, keys: [ "sk-tiny" ], tpm: 1000000, rpm: 2 }
+    - { id: tiny-cache, keys: [ "sk-tiny-cache" ], tpm: 1000000, rpm: 2 }
     - { id: other, keys: [ "sk-other" ], tpm: 1000000, rpm: 100000 }
   providers:
     - { id: a, type: openai, base-url: "${fake.a.url}/v1" }

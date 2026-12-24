@@ -4,6 +4,7 @@ import io.netty.channel.ChannelOption;
 import io.relaygate.cache.EmbeddingClient;
 import io.relaygate.cache.ResponseCache;
 import io.relaygate.cache.SemanticCache;
+import io.relaygate.metrics.GatewayMetrics;
 import io.relaygate.provider.ProviderRegistry;
 import io.relaygate.ratelimit.LocalRateLimiter;
 import io.relaygate.ratelimit.RateLimiter;
@@ -57,9 +58,10 @@ public class GatewayConfig {
     }
 
     @Bean
-    public RateLimiter rateLimiter(RelayGateProperties props, Clock clock, ObjectProvider<ReactiveStringRedisTemplate> redis) {
+    public RateLimiter rateLimiter(RelayGateProperties props, Clock clock, ObjectProvider<ReactiveStringRedisTemplate> redis,
+                                   GatewayMetrics metrics) {
         if ("redis".equalsIgnoreCase(props.rateLimit().backend())) {
-            return new RedisRateLimiter(redis.getObject(), clock, props.rateLimit().failOpen());
+            return new RedisRateLimiter(redis.getObject(), clock, props.rateLimit().failOpen(), metrics);
         }
         return new LocalRateLimiter(clock);
     }

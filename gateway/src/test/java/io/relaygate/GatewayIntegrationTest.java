@@ -210,6 +210,38 @@ class GatewayIntegrationTest {
     }
 
     @Test
+    void cacheHitStillConsumesRpmAndRejectedRequestsNeverTriggerEmbedding() {
+        String cachedPrompt = "rpm-cache-" + UUID.randomUUID();
+        String cachedBody = body("only-a", false, cachedPrompt, "\"temperature\":0");
+
+        // 1st request: MISS (consumes RPM #1, hits upstream & embedding once, stores in exact cache).
+        post("sk-tiny-cache", cachedBody, UUID.randomUUID().toString()).exchange()
+                .expectStatus().isOk()
+                .expectHeader().valueEquals("X-RelayGate-Cache", "MISS");
+        assertThat(A.hits.get()).isEqualTo(1);
+        assertThat(A.embeddingHits.get()).isEqualTo(1);
+
+        // 2nd request: exact HIT (consumes RPM #2, 0 new upstream/embedding hits).
+        post("sk-tiny-cache", cachedBody, UUID.randomUUID().toString()).exchange()
+                .expectStatus().isOk()
+                .expectHeader().valueEquals("X-RelayGate-Cache", "HIT");
+        assertThat(A.hits.get()).isEqualTo(1);
+        assertThat(A.embeddingHits.get()).isEqualTo(1);
+
+        // 3rd request: same cached prompt is rejected with 429 because RPM is exhausted.
+        post("sk-tiny-cache", cachedBody, UUID.randomUUID().toString()).exchange()
+                .expectStatus().isEqualTo(429)
+                .expectHeader().exists("Retry-After");
+
+        // 4th request: brand-new cacheable prompt rejected by RPM must NOT call /v1/embeddings.
+        String uncachedBody = body("only-a", false, "brand-new-" + UUID.randomUUID(), "\"temperature\":0");
+        post("sk-tiny-cache", uncachedBody, UUID.randomUUID().toString()).exchange()
+                .expectStatus().isEqualTo(429);
+        assertThat(A.hits.get()).isEqualTo(1);
+        assertThat(A.embeddingHits.get()).as("RPM-rejected request must not call embedding endpoint").isEqualTo(1);
+    }
+
+    @Test
     void requestRateLimitReturns429WithRetryAfter() {
         for (int i = 0; i < 2; i++) {
             post("sk-tiny", body("only-a", false, "rl " + i, null), UUID.randomUUID().toString()).exchange().expectStatus().isOk();

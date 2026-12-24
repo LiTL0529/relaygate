@@ -42,4 +42,8 @@ final class TokenBucket {
         refill(now);
         return tokens;
     }
+
+    long capacity() {
+        return (long) capacity;
+    }
 }
