@@ -367,6 +367,16 @@
           "refId": "C",
           "expr": "rate(relaygate_usage_dropped_total[1m])",
           "legendFormat": "dropped/s"
+        },
+        {
+          "refId": "D",
+          "expr": "rate(relaygate_usage_duplicated_total[1m])",
+          "legendFormat": "duplicated/s"
+        },
+        {
+          "refId": "E",
+          "expr": "rate(relaygate_usage_failed_total[1m])",
+          "legendFormat": "failed/s"
         }
       ]
     },

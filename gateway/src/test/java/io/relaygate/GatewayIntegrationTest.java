@@ -269,6 +269,21 @@ class GatewayIntegrationTest {
     }
 
     @Test
+    void twoIndependentRequestsReusingClientRequestIdPersistDistinctEvents() {
+        String reusedRid = "client-reused-" + UUID.randomUUID();
+        post("sk-test", body("only-a", false, "first " + UUID.randomUUID(), null), reusedRid)
+                .exchange().expectStatus().isOk();
+        post("sk-test", body("only-a", false, "second " + UUID.randomUUID(), null), reusedRid)
+                .exchange().expectStatus().isOk();
+
+        await().atMost(Duration.ofSeconds(5)).until(() ->
+                jdbc.queryForObject("SELECT COUNT(*) FROM usage_log WHERE request_id = ?", Long.class, reusedRid) == 2L);
+        List<String> eventIds = jdbc.queryForList(
+                "SELECT event_id FROM usage_log WHERE request_id = ?", String.class, reusedRid);
+        assertThat(eventIds).hasSize(2).doesNotHaveDuplicates();
+    }
+
+    @Test
     void rejectsUnknownKeyAndModel() {
         post("sk-wrong", body("chat", false, "x", null), "r1").exchange()
                 .expectStatus().isUnauthorized().expectBody().jsonPath("$.error.type").isEqualTo("authentication_error");

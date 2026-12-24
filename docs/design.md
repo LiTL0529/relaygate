@@ -123,17 +123,17 @@ LLM 请求的成本取决于 token 数，而输出 token 数要等响应结束�
 - embedding 调用失败或超时（1.5s）时降级为只用精确缓存，**缓存永远不能让请求失败**。
 - 阈值默认 0.92。阈值越低命中率越高、误命中越多，要用真实流量的离线回放来定。
 
-## 6. 用量计费
+## 6. 用量计费与幂等写入
 
-请求结束时生成一条 `UsageEvent`，放进一个有界的 `ArrayBlockingQueue`（非阻塞 `offer`），由单独一个写线程攒批（按条数或时间，默认 500 条 / 1 秒）用 JDBC batch 写 MySQL。
+请求结束时由服务端生成一条带全局唯一 `event_id`（UUID）的 `UsageEvent`，放进一个有界的 `ArrayBlockingQueue`（非阻塞 `offer`），由单独一个写线程攒批（按条数或时间，默认 500 条 / 1 秒）用 JDBC batch 写 MySQL：
 
-- **不阻塞 Netty 事件循环**：JDBC 是阻塞的，绝不能在事件循环线程上调用。
-- **写入次数从 N 降到 N/batch**。
-- **队列满了丢弃并计数**（`relaygate_usage_dropped_total`），而不是阻塞请求。计费精度下降是可观测、可报警的；请求变慢则会扩散成整个网关的故障。
-- 这里没有用 Reactor 的 `Sinks.many()`：多个线程并发 `tryEmitNext` 会返回 `FAIL_NON_SERIALIZED`，需要额外加锁，用一个普通的阻塞队列更简单可靠。
-- 多节点生产环境可以把队列换成 Kafka / RocketMQ，进程重启时也不丢事件。
+- **`event_id` 与 `request_id` 分离**：`event_id` 在事件构造时由服务端生成，在批量写入重试与重放中保持不变，通过数据库唯一约束 `uk_usage_event_id` 保证幂等去重；客户端传入的 `X-Request-Id` 仅用于链路跟踪，两次独立请求即便复用同一 `X-Request-Id` 也会因 `event_id` 不同而分别入库。
+- **不用 `INSERT IGNORE`，按条保留部分提交与真实数据错误**：`UsageRepository.insertBatchDetailed` 多条正常路径在事务内执行快速批插；单条写入或触发 `DataIntegrityViolationException`（含 `DuplicateKeyException`）回滚后退化为逐条插入。逐条分支对任意运行期异常（包括瞬态数据库错误与重复核验查询失败）均按条记入 `failed` 而不丢弃本轮已确认的 `inserted` / `duplicates`，且仅在核实 `event_id` 确实存在时才计重复（避免自定义其他唯一键冲突被误判为重复事件）。`UsageRecorder.flush` 即时上报当轮确认的**新增**（`relaygate_usage_written_total`）和**重复**（`relaygate_usage_duplicated_total`），仅重试仍未确认的事件；重试耗尽后计入 `relaygate_usage_failed_total` / `relaygate_usage_dropped_total`（需注意：若因网络超时等模糊异常耗尽重试，该计数代表“放弃重试、提交结果未确认”，不排除数据库已实际落盘，需按 `event_id` 对账核实）。
+- **旧表非破坏性迁移（区分自动幂等迁移与一次性手工 DDL）**：`schema-h2.sql` 与 `schema-mysql.sql` 将 `event_id` 唯一约束内嵌在 `CREATE TABLE IF NOT EXISTS` 中，避免在旧表启动阶段因缺少 `event_id` 列而报错；应用启动时由 `UsageSchemaMigrator`（幂等，可重复执行）按“加可空列 → 回填 `legacy-<id>` → 设 `NOT NULL` + 建唯一索引”自动升级旧表。仓库另提供 `gateway/src/main/resources/db/migrate-usage-event-id-mysql.sql`，该文件为面向 DBA 的**一次性手工 DDL 脚本**，不可重复执行。
+- **不阻塞 Netty 事件循环**：JDBC 是阻塞的，绝不能在事件循环线程上调用；写入次数从 N 降到 N/batch。
+- **边界声明（重要）**：完成 `event_id` 幂等去重解决的是“写库重试/已提交但调用方超时导致的重复记账”问题，**不等于可靠投递或真实扣款**。进程内有界队列满时仍会丢弃事件并计数，进程异常崩溃（如 `kill -9`）时内存队列中尚未刷盘的事件仍会丢失。多节点强可靠计费需要进一步引入持久化消息队列（Kafka / RocketMQ）与独立账务对账系统。
 
-`/admin/usage` 直接对 `usage_log` 做聚合，即按租户 × 模型的对账报表。
+`/admin/usage` 直接对 `usage_log` 做聚合，提供按租户 × 模型的对账报表。
 
 ## 7. 压测中发现的两个问题
 

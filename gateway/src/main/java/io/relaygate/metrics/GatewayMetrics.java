@@ -79,6 +79,14 @@ public class GatewayMetrics {
         counter("relaygate.usage.written").increment(n);
     }
 
+    public void usageDuplicated(int n) {
+        counter("relaygate.usage.duplicated").increment(n);
+    }
+
+    public void usageFailed(int n) {
+        counter("relaygate.usage.failed").increment(n);
+    }
+
     private Timer timer(String name, String... tags) {
         return timers.computeIfAbsent(key(name, tags), k -> Timer.builder(name).tags(tags)
                 .publishPercentileHistogram()
