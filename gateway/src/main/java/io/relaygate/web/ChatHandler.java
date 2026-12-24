@@ -9,8 +9,8 @@ import io.relaygate.common.GatewayException;
 import io.relaygate.common.Json;
 import io.relaygate.core.ChatResult;
 import io.relaygate.core.ChatService;
+import io.relaygate.core.CompletionResult;
 import io.relaygate.protocol.ChatRequest;
-import io.relaygate.protocol.ChunkAggregator;
 import io.relaygate.routing.ModelRouter;
 import org.springframework.http.MediaType;
 import org.springframework.http.ReactiveHttpOutputMessage;
@@ -47,8 +47,9 @@ public class ChatHandler {
         return request.bodyToMono(ObjectNode.class)
                 .switchIfEmpty(Mono.error(() -> GatewayException.badRequest("request body is required")))
                 .map(ChatRequest::from)
-                .flatMap(req -> chatService.chat(tenant, req, mode, requestId)
-                        .flatMap(result -> req.stream() ? stream(req, result, requestId) : aggregate(result, requestId)));
+                .flatMap(req -> req.stream()
+                        ? chatService.chat(tenant, req, mode, requestId).flatMap(r -> stream(req, r, requestId))
+                        : chatService.chatCompletion(tenant, req, mode, requestId).flatMap(r -> completion(r, requestId)));
     }
 
     /**
@@ -81,16 +82,12 @@ public class ChatHandler {
                 .body(inserter);
     }
 
-    private Mono<ServerResponse> aggregate(ChatResult result, String requestId) {
-        ChunkAggregator agg = new ChunkAggregator();
-        return result.chunks()
-                .doOnNext(agg::accept)
-                .then(Mono.fromSupplier(agg::toCompletion))
-                .flatMap(body -> ServerResponse.ok()
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .header(CACHE_HEADER, result.cacheStatus().name())
-                        .header("X-Request-Id", requestId)
-                        .bodyValue(body));
+    private Mono<ServerResponse> completion(CompletionResult result, String requestId) {
+        return ServerResponse.ok()
+                .contentType(MediaType.APPLICATION_JSON)
+                .header(CACHE_HEADER, result.cacheStatus().name())
+                .header("X-Request-Id", requestId)
+                .bodyValue(result.completion());
     }
 
     public Mono<ServerResponse> models(ServerRequest request) {

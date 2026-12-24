@@ -113,6 +113,15 @@ LLM 请求的成本取决于 token 数，而输出 token 数要等响应结束�
 
 缓存的是完整的 `chat.completion`；流式请求命中时，由 `CompletionReplayer` 拆成 chunk 回放。
 
+### 非流式请求合并（Singleflight）
+
+对单实例、同租户、同精确缓存键且允许缓存的非流式请求，网关通过 `RequestCoalescer` 合并重叠的冷缓存请求，避免高并发下相同冷请求穿透上游造成重复计费：
+
+- **只合并精确缓存路径的非流式请求**：流式、`X-RelayGate-Cache: bypass` 及默认不可缓存（`temperature > 0`）请求保持独立；共享的是实际聚合完成的 `ObjectNode`（通过 `Sinks.One` 发布并做防御拷贝），避免多个订阅重复触发冷 `Flux`。
+- **先写缓存再删在途键（写缓存异常不挂起等待者）**：领跑者成功后按“写精确缓存 → 删除在途记录 → 唤醒等待者”的顺序执行，并在 `ConcurrentHashMap.compute` 内二次检查精确缓存，关闭缓存写入与删除在途键之间的竞态窗口；即使写缓存本身抛异常，也会记录 `relaygate_cache_store_errors_total`、清理在途键并仍向领跑者与等待者发布已聚合好的结果（绝不让等待者挂到 120s 超时）。上游失败或超时先删在途记录再广播错误，允许后续立即重试。
+- **取消与全员取消策略**：单个等待者取消或超时只退订自己的 `Sinks.One` 视图，不影响领跑者和其他等待者；只有当所有订阅者（领跑者 + 全部等待者）都取消时，才取消上游订阅并清理在途键（触发正常取消结算）。
+- **跨键原子上限与计费区分**：在途键总数通过无锁 CAS（`tryReserveSlot`）在新建键时原子抢占、移除键时归还，跨键并发绝不突破 `max-in-flight-keys`（默认 1024），超限降级直连并计数（`relaygate_coalesce_bypassed_total`），同时不阻塞已有在途键的同键等待者加入；等待者保留独立 `X-Request-Id`，响应头标记 `X-RelayGate-Cache: COALESCED`，用量表记录 0 上游 token 且 `/admin/usage` 中 `coalesced` 与 `cache_hits` 单独统计。
+
 ### 语义缓存
 
 只比较**最后一条用户消息**的 embedding，其他所有内容（system prompt、历史轮次、tools、采样参数、模型）都进入**分区键**，必须完全一致。

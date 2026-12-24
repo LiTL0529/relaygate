@@ -98,6 +98,8 @@ relaygate:
       enabled: true
       ttl: 10m
       max-entries: 10000
+      max-in-flight-keys: 1024
+      coalesce-timeout: 120s
     semantic:
       enabled: false
       threshold: 0.92

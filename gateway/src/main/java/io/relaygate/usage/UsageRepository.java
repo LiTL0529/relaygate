@@ -46,6 +46,7 @@ public class UsageRepository {
                        SUM(completion_tokens)                          AS completion_tokens,
                        SUM(CASE WHEN status = 'OK' THEN 0 ELSE 1 END)  AS failed,
                        SUM(CASE WHEN cache_status IN ('HIT','SEMANTIC_HIT') THEN 1 ELSE 0 END) AS cache_hits,
+                       SUM(CASE WHEN cache_status = 'COALESCED' THEN 1 ELSE 0 END) AS coalesced,
                        SUM(CASE WHEN estimated THEN 1 ELSE 0 END)      AS estimated
                 FROM usage_log
                 WHERE ts >= ? AND ts < ?
